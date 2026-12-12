@@ -61,6 +61,38 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          node - << 'EOF'
+          const fs = require('fs');
+          const ver = (process.env.RELEASE_TAG || '').replace(/^v/i, '');
+          const text = fs.existsSync('CHANGELOG.md')
+            ? fs.readFileSync('CHANGELOG.md', 'utf8')
+            : '';
+          const sections = text.split(/^## /m).slice(1);
+          const match = sections.find((s) => {
+            const header = s.split(/\r?\n/, 1)[0].trim();
+            return (
+              header.startsWith(`[${ver}]`) ||
+              header.startsWith(`[v${ver}]`) ||
+              header.startsWith(`${ver} `) ||
+              header === ver
+            );
+          });
+          if (match) {
+            const body = match.split(/\r?\n/).slice(1).join('\n').trim();
+            fs.writeFileSync('release-notes.md', `${body}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'has_notes=true\n');
+            console.log(`Extracted CHANGELOG.md notes for ${ver}`);
+          } else {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'has_notes=false\n');
+            console.log(`No matching CHANGELOG.md section for ${ver}, falling back to auto-generated notes.`);
+          }
+          EOF
+
       - name: Upload zip artifact
         uses: actions/upload-artifact@v4
         with:
@@ -68,7 +100,17 @@ jobs:
           path: .output/*.zip
           retention-days: 90
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (from CHANGELOG.md)
+        if: steps.changelog.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Pokemon Card Scanner ${{ steps.meta.outputs.tag }}
+          body_path: release-notes.md
+          files: .output/*.zip
+
+      - name: Create GitHub Release (auto-generated fallback)
+        if: steps.changelog.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
