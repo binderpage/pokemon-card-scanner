@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -172 1138 234">
+  <!-- binderpage wordmark (light theme): binder #171717 + page #155dfc + amber cards #f59e0b -->
+  <g fill="none" stroke="#171717" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+    <!-- b -->
+    <g transform="translate(0 0)">
+      <path d="M 0 -158 V -22 L 22 0 H 64 L 86 -22 V -78 L 64 -100 H 22 L 0 -78" />
+    </g>
+    <!-- i -->
+    <g transform="translate(122 0)">
+      <path d="M 0 -100 V 0" />
+    </g>
+    <!-- n -->
+    <g transform="translate(158 0)">
+      <path d="M 0 0 V -100" />
+      <path d="M 0 -76 L 24 -100 H 58 L 82 -76 V 0" />
+    </g>
+    <!-- d -->
+    <g transform="translate(276 0)">
+      <path d="M 86 -158 V -22 L 64 0 H 22 L 0 -22 V -78 L 22 -100 H 64 L 86 -78" />
+    </g>
+    <!-- e -->
+    <g transform="translate(398 0)">
+      <path d="M 0 -52 H 84 V -78 L 62 -100 H 22 L 0 -78 V -22 L 22 0 H 64 L 80 -14" />
+    </g>
+    <!-- r -->
+    <g transform="translate(518 0)">
+      <path d="M 0 0 V -100" />
+      <path d="M 0 -76 L 24 -100 H 44 L 56 -88" />
+    </g>
+  </g>
+  <g fill="none" stroke="#155dfc" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+    <!-- p -->
+    <g transform="translate(602 0)">
+      <path d="M 0 -100 V 48" />
+      <path d="M 0 -78 L 22 -100 H 64 L 86 -78 V -22 L 64 0 H 22 L 0 -22" />
+    </g>
+    <!-- a -->
+    <g transform="translate(724 0)">
+      <path d="M 86 -100 V 0" />
+      <path d="M 86 -78 L 64 -100 H 22 L 0 -78 V -22 L 22 0 H 64 L 86 -22" />
+    </g>
+    <!-- g -->
+    <g transform="translate(846 0)">
+      <path d="M 86 -100 V 26 L 64 48 H 24 L 10 34" />
+      <path d="M 86 -78 L 64 -100 H 22 L 0 -78 V -22 L 22 0 H 64 L 86 -22" />
+    </g>
+    <!-- e -->
+    <g transform="translate(968 0)">
+      <path d="M 0 -52 H 84 V -78 L 62 -100 H 22 L 0 -78 V -22 L 22 0 H 64 L 80 -14" />
+    </g>
+  </g>
+  <!-- i dot: tilted amber mini-card -->
+  <g transform="rotate(14 126 -138)">
+    <rect x="111" y="-158" width="30" height="40" rx="6" fill="#f59e0b" />
+    <circle cx="126" cy="-145" r="4.2" fill="#ffffff" />
+  </g>
+  <!-- trailing accent: tilted amber mini-card -->
+  <g transform="rotate(14 1094 -34)">
+    <rect x="1076" y="-58" width="36" height="48" rx="7" fill="#f59e0b" />
+    <circle cx="1094" cy="-42" r="5" fill="#ffffff" />
+  </g>
+</svg>

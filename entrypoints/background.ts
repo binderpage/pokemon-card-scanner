@@ -1,0 +1,287 @@
+import { SITE_BASE_URL, loginPopupUrl } from '../lib/config';
+import type { CapturedCropPayload, ExtensionMessage } from '../lib/messages';
+
+const CONTEXT_MENU_ID = 'identify-pokemon-card';
+const PENDING_CAPTURE_KEY = 'pci_pending_capture_v1';
+export const PENDING_SCAN_RESULT_KEY = 'pci_pending_scan_result_v1';
+
+interface PendingCapture {
+  screenshotDataUrl: string;
+  tabId: number;
+}
+
+let loginWindowId: number | null = null;
+// 内存兜底（当 storage.session 不可用或配额超限时降级使用）
+let memoryPendingCapture: PendingCapture | null = null;
+
+async function savePendingCapture(capture: PendingCapture): Promise<void> {
+  memoryPendingCapture = capture;
+  try {
+    await chrome.storage.session?.set({ [PENDING_CAPTURE_KEY]: capture });
+  } catch {
+    // 截图超过 session storage 单项限制时回退内存缓存
+  }
+}
+
+async function readPendingCapture(): Promise<PendingCapture | null> {
+  if (memoryPendingCapture) return memoryPendingCapture;
+  try {
+    const res = await chrome.storage.session?.get(PENDING_CAPTURE_KEY);
+    return (res?.[PENDING_CAPTURE_KEY] as PendingCapture | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function clearPendingCapture(): Promise<void> {
+  memoryPendingCapture = null;
+  try {
+    await chrome.storage.session?.remove(PENDING_CAPTURE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+async function savePendingResult(payload: CapturedCropPayload): Promise<void> {
+  try {
+    await chrome.storage.session?.set({ [PENDING_SCAN_RESULT_KEY]: payload });
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function sendRuntimeMessageSafe(message: ExtensionMessage) {
+  chrome.runtime.sendMessage(message).catch(() => {
+    // Side Panel 尚未挂载或已关闭时忽略未接收报错
+  });
+}
+
+async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
+  try {
+    let tab = explicitTab;
+    if (!tab) {
+      const [active] = await chrome.tabs.query({
+        active: true,
+        lastFocusedWindow: true,
+      });
+      tab = active;
+    }
+
+    if (!tab?.id || tab.windowId == null) {
+      sendRuntimeMessageSafe({
+        type: 'SCAN_ERROR',
+        message: 'No active tab found to capture.',
+      });
+      return;
+    }
+
+    const url = tab.url ?? '';
+    if (
+      url.startsWith('chrome://') ||
+      url.startsWith('chrome-extension://') ||
+      url.startsWith('edge://') ||
+      url.startsWith('about:')
+    ) {
+      sendRuntimeMessageSafe({
+        type: 'SCAN_ERROR',
+        message:
+          'Chrome blocks capturing internal browser pages. Switch to a webpage (e.g. Reddit, Pinterest) and try again.',
+      });
+      return;
+    }
+
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: 'png',
+    });
+    await savePendingCapture({ screenshotDataUrl: dataUrl, tabId: tab.id });
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['crop-overlay.js'],
+    });
+  } catch (error) {
+    await clearPendingCapture();
+    const message =
+      error instanceof Error
+        ? error.message
+        : 'Could not capture this page. Try reloading the tab.';
+    sendRuntimeMessageSafe({
+      type: 'SCAN_ERROR',
+      message,
+    });
+  }
+}
+
+async function openLoginPopup() {
+  if (loginWindowId != null) {
+    try {
+      await chrome.windows.update(loginWindowId, { focused: true });
+      return;
+    } catch {
+      loginWindowId = null;
+    }
+  }
+
+  const width = 480;
+  const height = 660;
+  let left: number | undefined;
+  let top: number | undefined;
+
+  try {
+    const current = await chrome.windows.getLastFocused();
+    if (
+      current.left != null &&
+      current.top != null &&
+      current.width != null &&
+      current.height != null
+    ) {
+      left = Math.round(current.left + (current.width - width) / 2);
+      top = Math.round(current.top + (current.height - height) / 2);
+    }
+  } catch {
+    // 忽略窗口居中计算失败，交由系统默认定位
+  }
+
+  const created = await chrome.windows.create({
+    url: loginPopupUrl(),
+    type: 'popup',
+    width,
+    height,
+    left,
+    top,
+    focused: true,
+  });
+
+  loginWindowId = created.id ?? null;
+}
+
+export default defineBackground(() => {
+  // 点击工具栏图标直接打开 Side Panel
+  void chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true });
+
+  chrome.runtime.onInstalled.addListener(() => {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_ID,
+        title: 'Scan Pokemon Card',
+        contexts: ['page', 'image'],
+      });
+    });
+  });
+
+  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.windowId) return;
+    await chrome.sidePanel?.open({ windowId: tab.windowId });
+    await startScanOnActiveTab(tab);
+  });
+
+  chrome.commands.onCommand.addListener(async (command) => {
+    if (command !== 'scan-card') return;
+    const [tab] = await chrome.tabs.query({
+      active: true,
+      lastFocusedWindow: true,
+    });
+    if (tab?.windowId != null) {
+      await chrome.sidePanel?.open({ windowId: tab.windowId });
+    }
+    await startScanOnActiveTab(tab);
+  });
+
+  // 若正在扫描的目标标签页被关闭，及时重置侧边栏扫描态
+  chrome.tabs.onRemoved.addListener((closedTabId) => {
+    void (async () => {
+      const pending = await readPendingCapture();
+      if (pending && pending.tabId === closedTabId) {
+        await clearPendingCapture();
+        sendRuntimeMessageSafe({ type: 'CROP_CANCELLED' });
+      }
+    })();
+  });
+
+  // 监听主站登录弹窗：当 Better Auth 登录成功并跳离 /auth/* 时自动关闭弹窗并通知侧边栏刷新
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (loginWindowId == null || tab.windowId !== loginWindowId) return;
+    const url = changeInfo.url ?? tab.url;
+    if (!url || !url.startsWith(SITE_BASE_URL)) return;
+
+    try {
+      const parsed = new URL(url);
+      const isAuthPath = parsed.pathname.startsWith('/auth');
+      if (!isAuthPath && changeInfo.status === 'complete') {
+        const winId = loginWindowId;
+        loginWindowId = null;
+        void chrome.windows.remove(winId).catch(() => {});
+        sendRuntimeMessageSafe({ type: 'AUTH_COMPLETED' });
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  });
+
+  chrome.windows.onRemoved.addListener((windowId) => {
+    if (windowId === loginWindowId) {
+      loginWindowId = null;
+      // 用户手动关窗时也通知侧边栏重新校验一次登录态
+      sendRuntimeMessageSafe({ type: 'AUTH_COMPLETED' });
+    }
+  });
+
+  chrome.runtime.onMessage.addListener(
+    (message: ExtensionMessage, sender, sendResponse) => {
+      if (message.type === 'START_SCAN') {
+        void startScanOnActiveTab();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === 'OPEN_LOGIN_POPUP') {
+        void openLoginPopup();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === 'CROP_SELECTED') {
+        void (async () => {
+          const pending = await readPendingCapture();
+          await clearPendingCapture();
+
+          if (
+            !pending ||
+            (sender.tab?.id != null && pending.tabId !== sender.tab.id)
+          ) {
+            sendRuntimeMessageSafe({
+              type: 'SCAN_ERROR',
+              message:
+                'Captured screenshot expired. Please click Scan Card again.',
+            });
+            return;
+          }
+
+          const payload: CapturedCropPayload = {
+            screenshotDataUrl: pending.screenshotDataUrl,
+            rect: message.rect,
+            sourceUrl: message.sourceUrl,
+            sourceTitle: message.sourceTitle,
+          };
+
+          // 先写入 session storage 兜底，防止首次打开 Side Panel 时监听尚未就绪丢结果
+          await savePendingResult(payload);
+          sendRuntimeMessageSafe({
+            type: 'SCAN_RESULT_READY',
+            payload,
+          });
+        })();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === 'CROP_CANCELLED') {
+        void clearPendingCapture();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      return false;
+    }
+  );
+});

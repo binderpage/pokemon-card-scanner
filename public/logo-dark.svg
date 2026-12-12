@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- BinderPage logo（暗色主题）：摊开的卡册，左页提亮、右页描边换浅蓝 -->
+  <g transform="translate(32 34)">
+    <!-- 左页（亮蓝，左倾） -->
+    <g transform="rotate(-8)">
+      <rect x="-27" y="-22" width="25" height="42" rx="5" fill="#3b82f6"/>
+      <circle cx="-14.5" cy="-10" r="4" fill="#bfdbfe"/>
+    </g>
+    <!-- 右页（白卡浅蓝描边，右倾） -->
+    <g transform="rotate(8)">
+      <rect x="2" y="-22" width="25" height="42" rx="5" fill="#ffffff" stroke="#60a5fa" stroke-width="3"/>
+      <circle cx="14.5" cy="-10" r="4" fill="#f59e0b"/>
+      <rect x="6" y="6" width="17" height="3.5" rx="1.75" fill="#e2e8f0"/>
+    </g>
+    <!-- 中缝环扣 -->
+    <circle cx="-8" cy="-24" r="3.5" fill="#f59e0b"/>
+    <circle cx="0" cy="-25.5" r="3.5" fill="#f59e0b"/>
+    <circle cx="8" cy="-24" r="3.5" fill="#f59e0b"/>
+  </g>
+</svg>

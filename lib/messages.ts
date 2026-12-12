@@ -1,0 +1,29 @@
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
+export interface CapturedCropPayload {
+  screenshotDataUrl: string;
+  rect: CropRect;
+  sourceUrl: string;
+  sourceTitle: string;
+}
+
+export type ExtensionMessage =
+  | { type: 'START_SCAN' }
+  | {
+      type: 'CROP_SELECTED';
+      rect: CropRect;
+      sourceUrl: string;
+      sourceTitle: string;
+    }
+  | { type: 'CROP_CANCELLED' }
+  | { type: 'SCAN_RESULT_READY'; payload: CapturedCropPayload }
+  | { type: 'SCAN_ERROR'; message: string }
+  | { type: 'OPEN_LOGIN_POPUP' }
+  | { type: 'AUTH_COMPLETED' };
