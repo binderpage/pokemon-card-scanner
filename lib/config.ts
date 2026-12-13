@@ -11,10 +11,11 @@ export const R2_PUBLIC_BASE_URL = rawR2Url;
 export const EXTENSION_SOURCE = 'chrome_extension';
 
 export function cardImageUrl(externalId: string, locale = 'en'): string {
+  const normalizedLocale = locale?.trim() || 'en';
   const path =
-    locale === 'en'
-      ? `/card-images/${externalId}.png`
-      : `/card-images/${locale}/${externalId}.png`;
+    normalizedLocale === 'en'
+      ? `/card-images/xs/${externalId}.webp`
+      : `/card-images/xs/${normalizedLocale}/${externalId}.webp`;
   return `${R2_PUBLIC_BASE_URL}${path}`;
 }
 
