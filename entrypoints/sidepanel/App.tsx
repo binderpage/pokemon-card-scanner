@@ -218,8 +218,10 @@ export default function App() {
     void chrome.storage.local.set({ [SELECTION_STORAGE_KEY]: payload });
   }, [storageReady, targetMode, selectedBinderId, selectedTemplateId]);
 
-  const refreshAccountData = useCallback(async () => {
-    setAuthLoading(true);
+  const refreshAccountData = useCallback(async (silent = false) => {
+    if (!silent) {
+      setAuthLoading(true);
+    }
     setAuthError(null);
     try {
       const [bindersRes, draftsRes] = await Promise.all([
@@ -260,7 +262,9 @@ export default function App() {
         err instanceof Error ? err.message : 'Unable to connect to BinderPage'
       );
     } finally {
-      setAuthLoading(false);
+      if (!silent) {
+        setAuthLoading(false);
+      }
     }
   }, []);
 
@@ -459,7 +463,10 @@ export default function App() {
     [drafts]
   );
 
-  const addCardToBinder = async (binder: RemoteBinderItem) => {
+  const addCardToBinder = async (
+    binder: RemoteBinderItem,
+    options?: { scanNext?: boolean }
+  ) => {
     if (!activeMatch || binder.locked) return;
     setSubmitting(true);
     setActionError(null);
@@ -472,7 +479,25 @@ export default function App() {
         cards: [{ locale, externalId: activeMatch.externalId }],
       });
       setBinderResult(res);
-      void refreshAccountData();
+      setAuthData((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.id === binder.id
+                  ? {
+                      ...item,
+                      cardCount: item.cardCount + (res.addedCount || 1),
+                    }
+                  : item
+              ),
+            }
+          : prev
+      );
+      void refreshAccountData(true);
+      if (options?.scanNext) {
+        handleStartScan();
+      }
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
         setAuthData(null);
@@ -486,7 +511,10 @@ export default function App() {
     }
   };
 
-  const addCardToTemplate = async (templateId: string) => {
+  const addCardToTemplate = async (
+    templateId: string,
+    options?: { scanNext?: boolean }
+  ) => {
     if (!activeMatch) return;
     setSubmitting(true);
     setActionError(null);
@@ -498,7 +526,20 @@ export default function App() {
         cards: [{ locale, externalId: activeMatch.externalId }],
       });
       setTemplateResult(res);
-      void refreshAccountData();
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.id === templateId
+            ? {
+                ...d,
+                cardCount: d.cardCount + (res.addedCount ?? 1),
+              }
+            : d
+        )
+      );
+      void refreshAccountData(true);
+      if (options?.scanNext) {
+        handleStartScan();
+      }
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
         setAuthData(null);
@@ -538,7 +579,7 @@ export default function App() {
       });
       setSelectedBinderId(res.binderId);
       setBinderResult(res);
-      await refreshAccountData();
+      await refreshAccountData(true);
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
         setAuthData(null);
@@ -577,7 +618,7 @@ export default function App() {
       });
       setSelectedTemplateId(res.id);
       setTemplateResult({ ...res, created: true });
-      await refreshAccountData();
+      await refreshAccountData(true);
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
         setAuthData(null);
@@ -598,6 +639,76 @@ export default function App() {
       void addCardToTemplate(selectedDraft.id);
     }
   };
+
+  const handleAddAndScanNext = () => {
+    if (targetMode === 'binder') {
+      if (selectedBinder) {
+        void addCardToBinder(selectedBinder, { scanNext: true });
+      }
+    } else if (selectedDraft) {
+      void addCardToTemplate(selectedDraft.id, { scanNext: true });
+    }
+  };
+
+  // 侧边栏内快捷键：扫描中按 ESC 直接退出框选；Alt+Shift+P 随时触发识卡；识别完成后按 Enter 直接 Add & Scan Next
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (signOutOpen) return;
+
+      if (event.key === 'Escape' && scanning) {
+        event.preventDefault();
+        setScanning(false);
+        chrome.runtime.sendMessage({
+          type: 'CANCEL_SCAN',
+        } satisfies ExtensionMessage);
+        return;
+      }
+
+      if (event.altKey && event.shiftKey && event.code === 'KeyP') {
+        event.preventDefault();
+        handleStartScan();
+        return;
+      }
+
+      if (
+        event.key !== 'Enter' ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing
+      ) {
+        return;
+      }
+
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'BUTTON' ||
+          target.tagName === 'A' ||
+          target.isContentEditable ||
+          target.closest('[role="combobox"], [role="listbox"], [role="dialog"]'))
+      ) {
+        return;
+      }
+
+      if (submitting || scanning || !activeMatch) return;
+      const canAdd =
+        targetMode === 'binder'
+          ? Boolean(selectedBinder && !selectedBinder.locked)
+          : Boolean(selectedDraft);
+      if (!canAdd) return;
+
+      event.preventDefault();
+      handleAddAndScanNext();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const renderGridPicker = (
     current: GridOption,
@@ -950,24 +1061,45 @@ export default function App() {
                 onCreate={handleCreateBinder}
               />
 
-              <Button
-                type="button"
-                className="w-full"
-                onClick={handleAddButtonClick}
-                disabled={
-                  submitting ||
-                  !activeMatch ||
-                  !selectedBinder ||
-                  selectedBinder.locked
-                }
-              >
-                {submitting ? (
-                  <IconLoader2 className="size-4 animate-spin" />
-                ) : (
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  className="flex-1"
+                  onClick={handleAddAndScanNext}
+                  disabled={
+                    submitting ||
+                    !activeMatch ||
+                    !selectedBinder ||
+                    selectedBinder.locked
+                  }
+                >
+                  {submitting ? (
+                    <IconLoader2 className="size-4 animate-spin" />
+                  ) : (
+                    <IconFocus2 className="size-4" />
+                  )}
+                  <span>Add &amp; Scan Next</span>
+                  <kbd className="ml-0.5 hidden rounded bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block">
+                    Enter
+                  </kbd>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  title="Add to Binder only"
+                  onClick={handleAddButtonClick}
+                  disabled={
+                    submitting ||
+                    !activeMatch ||
+                    !selectedBinder ||
+                    selectedBinder.locked
+                  }
+                >
                   <IconBook2 className="size-4" />
-                )}
-                <span>Add to Binder</span>
-              </Button>
+                  <span>Add</span>
+                </Button>
+              </div>
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -990,19 +1122,35 @@ export default function App() {
                 onCreate={handleCreateTemplate}
               />
 
-              <Button
-                type="button"
-                className="w-full"
-                onClick={handleAddButtonClick}
-                disabled={submitting || !activeMatch || !selectedDraft}
-              >
-                {submitting ? (
-                  <IconLoader2 className="size-4 animate-spin" />
-                ) : (
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  className="flex-1"
+                  onClick={handleAddAndScanNext}
+                  disabled={submitting || !activeMatch || !selectedDraft}
+                >
+                  {submitting ? (
+                    <IconLoader2 className="size-4 animate-spin" />
+                  ) : (
+                    <IconFocus2 className="size-4" />
+                  )}
+                  <span>Add &amp; Scan Next</span>
+                  <kbd className="ml-0.5 hidden rounded bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block">
+                    Enter
+                  </kbd>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="shrink-0"
+                  title="Add to Template only"
+                  onClick={handleAddButtonClick}
+                  disabled={submitting || !activeMatch || !selectedDraft}
+                >
                   <IconLayoutGrid className="size-4" />
-                )}
-                <span>Add to Template</span>
-              </Button>
+                  <span>Add</span>
+                </Button>
+              </div>
             </div>
           )}
 

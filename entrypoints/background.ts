@@ -169,22 +169,20 @@ export default defineBackground(() => {
     });
   });
 
-  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.windowId) return;
-    await chrome.sidePanel?.open({ windowId: tab.windowId });
-    await startScanOnActiveTab(tab);
+    // sidePanel.open 必须在用户手势同步栈内调用，不能先 await 其他异步 API
+    void chrome.sidePanel?.open({ windowId: tab.windowId }).catch(() => {});
+    void startScanOnActiveTab(tab);
   });
 
-  chrome.commands.onCommand.addListener(async (command) => {
+  chrome.commands.onCommand.addListener((command, tab) => {
     if (command !== 'scan-card') return;
-    const [tab] = await chrome.tabs.query({
-      active: true,
-      lastFocusedWindow: true,
-    });
+    // 直接使用 onCommand 传入的 tab 同步打开 Side Panel，避免先 await tabs.query 导致用户手势失效报错
     if (tab?.windowId != null) {
-      await chrome.sidePanel?.open({ windowId: tab.windowId });
+      void chrome.sidePanel?.open({ windowId: tab.windowId }).catch(() => {});
     }
-    await startScanOnActiveTab(tab);
+    void startScanOnActiveTab(tab);
   });
 
   // 若正在扫描的目标标签页被关闭，及时重置侧边栏扫描态
@@ -230,6 +228,30 @@ export default defineBackground(() => {
     (message: ExtensionMessage, sender, sendResponse) => {
       if (message.type === 'START_SCAN') {
         void startScanOnActiveTab();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === 'CANCEL_SCAN') {
+        void (async () => {
+          const pending = await readPendingCapture();
+          await clearPendingCapture();
+          let tabId = pending?.tabId;
+          if (tabId == null) {
+            const [active] = await chrome.tabs.query({
+              active: true,
+              lastFocusedWindow: true,
+            });
+            tabId = active?.id;
+          }
+          if (tabId != null) {
+            await chrome.tabs
+              .sendMessage(tabId, {
+                type: 'CANCEL_SCAN',
+              } satisfies ExtensionMessage)
+              .catch(() => {});
+          }
+        })();
         sendResponse({ ok: true });
         return false;
       }

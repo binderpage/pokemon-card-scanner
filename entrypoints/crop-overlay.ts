@@ -229,6 +229,12 @@ export default defineUnlistedScript(() => {
     }
   };
 
+  const onRuntimeMessage = (message: ExtensionMessage) => {
+    if (message.type === 'CANCEL_SCAN') {
+      cleanup();
+    }
+  };
+
   const cleanup = () => {
     if (hoverRafId != null) {
       cancelAnimationFrame(hoverRafId);
@@ -237,6 +243,7 @@ export default defineUnlistedScript(() => {
     window.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('mousemove', onMouseMove, true);
     window.removeEventListener('mouseup', onMouseUp, true);
+    chrome.runtime.onMessage.removeListener(onRuntimeMessage);
     host.remove();
   };
 
@@ -387,4 +394,5 @@ export default defineUnlistedScript(() => {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('mousemove', onMouseMove, true);
   window.addEventListener('mouseup', onMouseUp, true);
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
 });
