@@ -1,12 +1,17 @@
 import {
+  IconArrowBigUp,
   IconBook2,
   IconCheck,
+  IconChevronUp,
+  IconCommand,
   IconCopy,
+  IconCornerDownLeft,
   IconExternalLink,
   IconFocus2,
   IconLayoutGrid,
   IconLoader2,
   IconLogout,
+  IconOption,
   IconUser,
 } from '@tabler/icons-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -22,6 +27,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
+import { Kbd, KbdGroup } from '@/components/ui/kbd';
 import {
   SearchableSelect,
   type SearchableOption,
@@ -73,8 +79,145 @@ interface SavedSelection {
   templateId: string;
 }
 
+interface CachedAccountData {
+  authData: BindersResponse;
+  drafts: RemoteTemplateDraft[];
+}
+
 const SELECTION_STORAGE_KEY = 'pci_last_target_v1';
+const ACCOUNT_CACHE_KEY = 'pci_account_cache_v1';
 const PENDING_SCAN_RESULT_KEY = 'pci_pending_scan_result_v1';
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } })
+      .userAgentData?.platform ??
+    navigator.platform ??
+    '';
+  return (
+    /mac|iphone|ipad|ipod/i.test(platform) ||
+    /Mac OS X/i.test(navigator.userAgent)
+  );
+}
+
+type ShortcutToken =
+  | { kind: 'option' }
+  | { kind: 'shift' }
+  | { kind: 'command' }
+  | { kind: 'control' }
+  | { kind: 'enter' }
+  | { kind: 'text'; label: string };
+
+function parseShortcutTokens(shortcut: string, isMac: boolean): ShortcutToken[] {
+  const raw = shortcut.trim();
+  if (!raw) return [];
+
+  // Chrome 在 macOS 上返回的快捷键常为连写符号（如 "⌥⇧P"、"⌘⇧P"），Windows/Linux 则为 "Alt+Shift+P"
+  const parts = raw.includes('+')
+    ? raw
+        .split('+')
+        .map((part) => part.trim())
+        .filter(Boolean)
+    : Array.from(raw).reduce<string[]>((acc, ch) => {
+        if ('⌘⌥⇧⌃↵'.includes(ch)) {
+          acc.push(ch);
+        } else {
+          const prev = acc[acc.length - 1];
+          if (prev && !'⌘⌥⇧⌃↵'.includes(prev)) {
+            acc[acc.length - 1] = prev + ch;
+          } else {
+            acc.push(ch);
+          }
+        }
+        return acc;
+      }, []);
+
+  return parts.map((part): ShortcutToken => {
+    const lower = part.toLowerCase();
+    if (part === '⌥' || lower === 'option' || (isMac && lower === 'alt')) {
+      return { kind: 'option' };
+    }
+    if (part === '⇧' || (isMac && lower === 'shift')) {
+      return { kind: 'shift' };
+    }
+    if (part === '⌘' || lower === 'command' || lower === 'cmd' || lower === 'meta') {
+      return { kind: 'command' };
+    }
+    if (part === '⌃' || (isMac && (lower === 'ctrl' || lower === 'control' || lower === 'macctrl'))) {
+      return { kind: 'control' };
+    }
+    if (part === '↵' || (isMac && (lower === 'enter' || lower === 'return'))) {
+      return { kind: 'enter' };
+    }
+    return { kind: 'text', label: part };
+  });
+}
+
+function ShortcutKeycaps({
+  shortcut,
+  isMac,
+  kbdClassName,
+  className,
+  title,
+}: {
+  shortcut: string;
+  isMac: boolean;
+  kbdClassName?: string;
+  className?: string;
+  title?: string;
+}) {
+  const tokens = parseShortcutTokens(shortcut, isMac);
+  return (
+    <KbdGroup className={className} title={title}>
+      {tokens.map((token, idx) => {
+        if (token.kind === 'option') {
+          return (
+            <Kbd key={`opt-${idx}`} className={kbdClassName} aria-label="Option">
+              <IconOption stroke={2} />
+            </Kbd>
+          );
+        }
+        if (token.kind === 'shift') {
+          return (
+            <Kbd key={`shift-${idx}`} className={kbdClassName} aria-label="Shift">
+              <IconArrowBigUp stroke={2} />
+            </Kbd>
+          );
+        }
+        if (token.kind === 'command') {
+          return (
+            <Kbd key={`cmd-${idx}`} className={kbdClassName} aria-label="Command">
+              <IconCommand stroke={2} />
+            </Kbd>
+          );
+        }
+        if (token.kind === 'control') {
+          return (
+            <Kbd key={`ctrl-${idx}`} className={kbdClassName} aria-label="Control">
+              <IconChevronUp stroke={2} />
+            </Kbd>
+          );
+        }
+        if (token.kind === 'enter') {
+          return (
+            <Kbd key={`enter-${idx}`} className={kbdClassName} aria-label="Return">
+              <IconCornerDownLeft stroke={2} />
+            </Kbd>
+          );
+        }
+        return (
+          <Kbd
+            key={`txt-${idx}-${token.label}`}
+            className={cn(token.label.length > 1 && 'px-1.5', kbdClassName)}
+          >
+            {token.label}
+          </Kbd>
+        );
+      })}
+    </KbdGroup>
+  );
+}
 
 function confidenceMeta(score: number): {
   label: string;
@@ -146,15 +289,38 @@ function resolveLastOccupiedPage(binder: RemoteBinderItem): number {
   return 0;
 }
 
+/** 获取当前激活标签页的 http(s) URL 作为新建模板的默认 sourceUrl（超出后端 400 字符上限时尝试去除查询参数）。 */
+async function getActiveTabSourceUrl(): Promise<string | undefined> {
+  try {
+    const [active] = await chrome.tabs.query({
+      active: true,
+      lastFocusedWindow: true,
+    });
+    const raw = active?.url?.trim();
+    if (!raw) return undefined;
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    if (raw.length <= 400) return raw;
+    const stripped = `${parsed.origin}${parsed.pathname}`;
+    return stripped.length <= 400 ? stripped : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export default function App() {
   // Auth, binders & template drafts
   const [authData, setAuthData] = useState<BindersResponse | null>(null);
   const [drafts, setDrafts] = useState<RemoteTemplateDraft[]>([]);
   const [authLoading, setAuthLoading] = useState(true);
+  const [loggingIn, setLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const hasCachedAccountRef = useRef(false);
 
   // Remembered target selection
   const [targetMode, setTargetMode] = useState<TargetMode>('binder');
@@ -190,22 +356,52 @@ export default function App() {
   const [templateResult, setTemplateResult] =
     useState<TemplateDraftMutationResult | null>(null);
 
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const [scanShortcut, setScanShortcut] = useState(
+    isMac ? '⌥⇧P' : 'Alt+Shift+P'
+  );
+
+  // 读取 Chrome 实际绑定的快捷键（自动适配系统符号及用户在 chrome://extensions/shortcuts 里的自定义键位）
   useEffect(() => {
-    chrome.storage.local.get(SELECTION_STORAGE_KEY, (res) => {
-      const saved = res[SELECTION_STORAGE_KEY] as
-        | Partial<SavedSelection>
-        | undefined;
-      if (saved?.mode === 'binder' || saved?.mode === 'template') {
-        setTargetMode(saved.mode);
+    chrome.commands?.getAll?.((commands) => {
+      const scanCmd = commands.find((cmd) => cmd.name === 'scan-card');
+      if (scanCmd?.shortcut) {
+        setScanShortcut(scanCmd.shortcut);
       }
-      if (typeof saved?.binderId === 'string') {
-        setSelectedBinderId(saved.binderId);
-      }
-      if (typeof saved?.templateId === 'string') {
-        setSelectedTemplateId(saved.templateId);
-      }
-      setStorageReady(true);
     });
+  }, []);
+
+  useEffect(() => {
+    chrome.storage.local.get(
+      [SELECTION_STORAGE_KEY, ACCOUNT_CACHE_KEY],
+      (res) => {
+        const saved = res[SELECTION_STORAGE_KEY] as
+          | Partial<SavedSelection>
+          | undefined;
+        if (saved?.mode === 'binder' || saved?.mode === 'template') {
+          setTargetMode(saved.mode);
+        }
+        if (typeof saved?.binderId === 'string') {
+          setSelectedBinderId(saved.binderId);
+        }
+        if (typeof saved?.templateId === 'string') {
+          setSelectedTemplateId(saved.templateId);
+        }
+
+        // 优先用本地缓存秒开登录态与列表，避免每次打开侧边栏都卡在 Checking session
+        const cached = res[ACCOUNT_CACHE_KEY] as
+          | Partial<CachedAccountData>
+          | undefined;
+        if (cached?.authData?.user?.id) {
+          hasCachedAccountRef.current = true;
+          setAuthData(cached.authData);
+          setDrafts(Array.isArray(cached.drafts) ? cached.drafts : []);
+          setAuthLoading(false);
+        }
+
+        setStorageReady(true);
+      }
+    );
   }, []);
 
   useEffect(() => {
@@ -231,6 +427,17 @@ export default function App() {
       setAuthData(bindersRes);
       const draftItems = draftsRes?.items ?? [];
       setDrafts(draftItems);
+
+      if (bindersRes) {
+        void chrome.storage.local.set({
+          [ACCOUNT_CACHE_KEY]: {
+            authData: bindersRes,
+            drafts: draftItems,
+          } satisfies CachedAccountData,
+        });
+      } else {
+        void chrome.storage.local.remove(ACCOUNT_CACHE_KEY);
+      }
 
       if (bindersRes && bindersRes.items.length > 0) {
         setSelectedBinderId((prev) => {
@@ -270,8 +477,10 @@ export default function App() {
 
   useEffect(() => {
     if (!storageReady) return;
-    void refreshAccountData();
-    void loadFingerprintIndex('en').catch(() => {});
+    // 命中缓存时静默刷新；指纹索引延后到登录态同步完成后再后台预热，避免抢占首屏带宽
+    void refreshAccountData(hasCachedAccountRef.current).finally(() => {
+      void loadFingerprintIndex('en').catch(() => {});
+    });
   }, [storageReady, refreshAccountData]);
 
   const runMatchWithFingerprint = useCallback(
@@ -353,7 +562,10 @@ export default function App() {
 
   useEffect(() => {
     const listener = (msg: ExtensionMessage) => {
-      if (msg.type === 'SCAN_RESULT_READY') {
+      if (msg.type === 'SCAN_STARTED') {
+        setScanError(null);
+        setScanning(true);
+      } else if (msg.type === 'SCAN_RESULT_READY') {
         void chrome.storage.session
           ?.remove(PENDING_SCAN_RESULT_KEY)
           .catch(() => {});
@@ -364,7 +576,9 @@ export default function App() {
       } else if (msg.type === 'CROP_CANCELLED') {
         setScanning(false);
       } else if (msg.type === 'AUTH_COMPLETED') {
-        void refreshAccountData();
+        void refreshAccountData().finally(() => {
+          setLoggingIn(false);
+        });
       }
     };
 
@@ -388,6 +602,8 @@ export default function App() {
   };
 
   const handleOpenLogin = () => {
+    setAuthError(null);
+    setLoggingIn(true);
     chrome.runtime.sendMessage({
       type: 'OPEN_LOGIN_POPUP',
     } satisfies ExtensionMessage);
@@ -398,6 +614,8 @@ export default function App() {
     setActionError(null);
     try {
       await signOutSession();
+      hasCachedAccountRef.current = false;
+      void chrome.storage.local.remove(ACCOUNT_CACHE_KEY);
       setAuthData(null);
       setDrafts([]);
       setBinderResult(null);
@@ -553,14 +771,10 @@ export default function App() {
     }
   };
 
-  const handleSelectBinder = async (binderId: string) => {
+  const handleSelectBinder = (binderId: string) => {
     setSelectedBinderId(binderId);
     setBinderResult(null);
     setActionError(null);
-    const binder = authData?.items.find((b) => b.id === binderId);
-    if (binder && activeMatch) {
-      await addCardToBinder(binder);
-    }
   };
 
   const handleCreateBinder = async (title: string) => {
@@ -573,9 +787,7 @@ export default function App() {
         title,
         cols: newBinderGrid.cols,
         rows: newBinderGrid.rows,
-        cards: activeMatch
-          ? [{ locale, externalId: activeMatch.externalId }]
-          : [],
+        cards: [],
       });
       setSelectedBinderId(res.binderId);
       setBinderResult(res);
@@ -593,13 +805,10 @@ export default function App() {
     }
   };
 
-  const handleSelectTemplate = async (templateId: string) => {
+  const handleSelectTemplate = (templateId: string) => {
     setSelectedTemplateId(templateId);
     setTemplateResult(null);
     setActionError(null);
-    if (activeMatch) {
-      await addCardToTemplate(templateId);
-    }
   };
 
   const handleCreateTemplate = async (title: string) => {
@@ -608,13 +817,13 @@ export default function App() {
     setBinderResult(null);
     setTemplateResult(null);
     try {
+      const sourceUrl = await getActiveTabSourceUrl();
       const res = await createTemplateDraftWithCards({
         title,
         cols: newTemplateGrid.cols,
         rows: newTemplateGrid.rows,
-        cards: activeMatch
-          ? [{ locale, externalId: activeMatch.externalId }]
-          : [],
+        cards: [],
+        sourceUrl,
       });
       setSelectedTemplateId(res.id);
       setTemplateResult({ ...res, created: true });
@@ -655,12 +864,28 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (signOutOpen) return;
 
-      if (event.key === 'Escape' && scanning) {
-        event.preventDefault();
-        setScanning(false);
-        chrome.runtime.sendMessage({
-          type: 'CANCEL_SCAN',
-        } satisfies ExtensionMessage);
+      if (event.key === 'Escape' || event.code === 'Escape') {
+        const target = event.target as HTMLElement | null;
+        const inPopupControl = Boolean(
+          target?.closest(
+            'input, textarea, [role="combobox"], [role="listbox"], [role="dialog"]'
+          )
+        );
+        if (scanning) {
+          event.preventDefault();
+          event.stopPropagation();
+          setScanning(false);
+          chrome.runtime.sendMessage({
+            type: 'CANCEL_SCAN',
+          } satisfies ExtensionMessage);
+          return;
+        }
+        // 即使本地 scanning 状态已重置，非下拉/输入框场景下按 ESC 也幂等触发一次取消，避免遮罩残留
+        if (!inPopupControl) {
+          chrome.runtime.sendMessage({
+            type: 'CANCEL_SCAN',
+          } satisfies ExtensionMessage);
+        }
         return;
       }
 
@@ -706,8 +931,8 @@ export default function App() {
       handleAddAndScanNext();
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   });
 
   const renderGridPicker = (
@@ -786,11 +1011,13 @@ export default function App() {
                 )}
               </Button>
 
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <span>Shortcut</span>
-                <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
-                  Alt+Shift+P
-                </kbd>
+                <ShortcutKeycaps
+                  shortcut={scanShortcut}
+                  isMac={isMac}
+                  kbdClassName="bg-background text-foreground"
+                />
               </div>
             </div>
 
@@ -821,12 +1048,12 @@ export default function App() {
                   </>
                 )}
               </Button>
-              <kbd
+              <ShortcutKeycaps
+                shortcut={scanShortcut}
+                isMac={isMac}
                 title="Keyboard shortcut"
-                className="hidden shrink-0 rounded-lg border border-border bg-muted/50 px-2 py-1.5 font-mono text-[10px] font-medium text-muted-foreground sm:inline-block"
-              >
-                Alt+Shift+P
-              </kbd>
+                className="shrink-0"
+              />
             </div>
 
             {scanError && (
@@ -1023,7 +1250,12 @@ export default function App() {
             </TabsList>
           </Tabs>
 
-          {!authData ? (
+          {authLoading && !authData ? (
+            <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/40 px-3 py-6 text-xs text-muted-foreground">
+              <IconLoader2 className="size-4 animate-spin" />
+              <span>Signing in…</span>
+            </div>
+          ) : !authData ? (
             <div className="flex flex-col items-center gap-2.5 rounded-xl bg-muted/40 px-3 py-4 text-center">
               <p className="text-xs leading-relaxed text-muted-foreground">
                 Sign in to save identified cards to your Binder or Template
@@ -1032,8 +1264,16 @@ export default function App() {
               {authError && (
                 <p className="text-xs text-destructive">{authError}</p>
               )}
-              <Button type="button" size="sm" onClick={handleOpenLogin}>
-                <span>Sign in to BinderPage</span>
+              <Button
+                type="button"
+                size="sm"
+                title={loggingIn ? 'Click to focus sign-in window' : undefined}
+                onClick={handleOpenLogin}
+              >
+                {loggingIn && <IconLoader2 className="size-3.5 animate-spin" />}
+                <span>
+                  {loggingIn ? 'Waiting for sign-in…' : 'Sign in to BinderPage'}
+                </span>
               </Button>
             </div>
           ) : targetMode === 'binder' ? (
@@ -1044,11 +1284,7 @@ export default function App() {
                 placeholder="Select or create binder"
                 searchPlaceholder="Search binders…"
                 emptyHint="No binders yet — type a name to create"
-                createLabel={(q) =>
-                  activeMatch
-                    ? `Create "${q}" (${newBinderGrid.label}) & add`
-                    : `Create "${q}" (${newBinderGrid.label})`
-                }
+                createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
                 renderCreateExtra={() =>
                   renderGridPicker(
                     newBinderGrid,
@@ -1079,9 +1315,6 @@ export default function App() {
                     <IconFocus2 className="size-4" />
                   )}
                   <span>Add &amp; Scan Next</span>
-                  <kbd className="ml-0.5 hidden rounded bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block">
-                    Enter
-                  </kbd>
                 </Button>
                 <Button
                   type="button"
@@ -1109,11 +1342,7 @@ export default function App() {
                 placeholder="Select or create draft"
                 searchPlaceholder="Search template drafts…"
                 emptyHint="No drafts yet — type a name to create"
-                createLabel={(q) =>
-                  activeMatch
-                    ? `Create "${q}" (${newTemplateGrid.label}) & add`
-                    : `Create "${q}" (${newTemplateGrid.label})`
-                }
+                createLabel={(q) => `Create "${q}" (${newTemplateGrid.label})`}
                 renderCreateExtra={() =>
                   renderGridPicker(newTemplateGrid, setNewTemplateGrid, false)
                 }
@@ -1135,9 +1364,6 @@ export default function App() {
                     <IconFocus2 className="size-4" />
                   )}
                   <span>Add &amp; Scan Next</span>
-                  <kbd className="ml-0.5 hidden rounded bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block">
-                    Enter
-                  </kbd>
                 </Button>
                 <Button
                   type="button"
@@ -1213,7 +1439,7 @@ export default function App() {
         {authLoading ? (
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <IconLoader2 className="size-4 animate-spin" />
-            <span>Checking session…</span>
+            <span>Signing in…</span>
           </div>
         ) : authData ? (
           <>
@@ -1306,9 +1532,11 @@ export default function App() {
               type="button"
               variant="outline"
               size="sm"
+              title={loggingIn ? 'Click to focus sign-in window' : undefined}
               onClick={handleOpenLogin}
             >
-              <span>Sign in</span>
+              {loggingIn && <IconLoader2 className="size-3.5 animate-spin" />}
+              <span>{loggingIn ? 'Signing in…' : 'Sign in'}</span>
             </Button>
           </>
         )}

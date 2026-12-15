@@ -13,6 +13,9 @@ interface PendingCapture {
 let loginWindowId: number | null = null;
 // 内存兜底（当 storage.session 不可用或配额超限时降级使用）
 let memoryPendingCapture: PendingCapture | null = null;
+// 递增扫描代际令牌，用于防止 captureVisibleTab 期间收到 CANCEL_SCAN 导致遮罩被晚一步重新注入
+let activeScanToken = 0;
+let activeScanTabId: number | null = null;
 
 async function savePendingCapture(capture: PendingCapture): Promise<void> {
   memoryPendingCapture = capture;
@@ -56,7 +59,54 @@ function sendRuntimeMessageSafe(message: ExtensionMessage) {
   });
 }
 
+async function teardownOverlayOnTab(tabId: number): Promise<void> {
+  await Promise.allSettled([
+    chrome.tabs.sendMessage(tabId, {
+      type: 'CANCEL_SCAN',
+    } satisfies ExtensionMessage),
+    chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        window.dispatchEvent(new CustomEvent('__pci_cancel_scan__'));
+        document.getElementById('__pokemon_card_identifier_overlay__')?.remove();
+      },
+    }),
+  ]);
+}
+
+async function cancelActiveScan(): Promise<void> {
+  activeScanToken += 1;
+  const pending = await readPendingCapture();
+  const targetTabIds = new Set<number>();
+
+  if (pending?.tabId != null) {
+    targetTabIds.add(pending.tabId);
+  }
+  if (activeScanTabId != null) {
+    targetTabIds.add(activeScanTabId);
+  }
+
+  activeScanTabId = null;
+  await clearPendingCapture();
+
+  if (targetTabIds.size === 0) {
+    const [active] = await chrome.tabs.query({
+      active: true,
+      lastFocusedWindow: true,
+    });
+    if (active?.id != null) {
+      targetTabIds.add(active.id);
+    }
+  }
+
+  await Promise.allSettled(
+    Array.from(targetTabIds, (tabId) => teardownOverlayOnTab(tabId))
+  );
+  sendRuntimeMessageSafe({ type: 'CROP_CANCELLED' });
+}
+
 async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
+  const scanToken = ++activeScanToken;
   try {
     let tab = explicitTab;
     if (!tab) {
@@ -66,6 +116,8 @@ async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
       });
       tab = active;
     }
+
+    if (scanToken !== activeScanToken) return;
 
     if (!tab?.id || tab.windowId == null) {
       sendRuntimeMessageSafe({
@@ -90,16 +142,31 @@ async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
       return;
     }
 
+    activeScanTabId = tab.id;
+    sendRuntimeMessageSafe({ type: 'SCAN_STARTED' });
+
     const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
       format: 'png',
     });
+    if (scanToken !== activeScanToken) return;
+
     await savePendingCapture({ screenshotDataUrl: dataUrl, tabId: tab.id });
+    if (scanToken !== activeScanToken) {
+      await clearPendingCapture();
+      return;
+    }
 
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ['crop-overlay.js'],
     });
+    if (scanToken !== activeScanToken) {
+      await clearPendingCapture();
+      await teardownOverlayOnTab(tab.id);
+    }
   } catch (error) {
+    if (scanToken !== activeScanToken) return;
+    activeScanTabId = null;
     await clearPendingCapture();
     const message =
       error instanceof Error
@@ -113,46 +180,51 @@ async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
 }
 
 async function openLoginPopup() {
-  if (loginWindowId != null) {
-    try {
-      await chrome.windows.update(loginWindowId, { focused: true });
-      return;
-    } catch {
-      loginWindowId = null;
-    }
-  }
-
-  const width = 480;
-  const height = 660;
-  let left: number | undefined;
-  let top: number | undefined;
-
   try {
-    const current = await chrome.windows.getLastFocused();
-    if (
-      current.left != null &&
-      current.top != null &&
-      current.width != null &&
-      current.height != null
-    ) {
-      left = Math.round(current.left + (current.width - width) / 2);
-      top = Math.round(current.top + (current.height - height) / 2);
+    if (loginWindowId != null) {
+      try {
+        await chrome.windows.update(loginWindowId, { focused: true });
+        return;
+      } catch {
+        loginWindowId = null;
+      }
     }
+
+    const width = 480;
+    const height = 660;
+    let left: number | undefined;
+    let top: number | undefined;
+
+    try {
+      const current = await chrome.windows.getLastFocused();
+      if (
+        current.left != null &&
+        current.top != null &&
+        current.width != null &&
+        current.height != null
+      ) {
+        left = Math.round(current.left + (current.width - width) / 2);
+        top = Math.round(current.top + (current.height - height) / 2);
+      }
+    } catch {
+      // 忽略窗口居中计算失败，交由系统默认定位
+    }
+
+    const created = await chrome.windows.create({
+      url: loginPopupUrl(),
+      type: 'popup',
+      width,
+      height,
+      left,
+      top,
+      focused: true,
+    });
+
+    loginWindowId = created.id ?? null;
   } catch {
-    // 忽略窗口居中计算失败，交由系统默认定位
+    loginWindowId = null;
+    sendRuntimeMessageSafe({ type: 'AUTH_COMPLETED' });
   }
-
-  const created = await chrome.windows.create({
-    url: loginPopupUrl(),
-    type: 'popup',
-    width,
-    height,
-    left,
-    top,
-    focused: true,
-  });
-
-  loginWindowId = created.id ?? null;
 }
 
 export default defineBackground(() => {
@@ -233,27 +305,10 @@ export default defineBackground(() => {
       }
 
       if (message.type === 'CANCEL_SCAN') {
-        void (async () => {
-          const pending = await readPendingCapture();
-          await clearPendingCapture();
-          let tabId = pending?.tabId;
-          if (tabId == null) {
-            const [active] = await chrome.tabs.query({
-              active: true,
-              lastFocusedWindow: true,
-            });
-            tabId = active?.id;
-          }
-          if (tabId != null) {
-            await chrome.tabs
-              .sendMessage(tabId, {
-                type: 'CANCEL_SCAN',
-              } satisfies ExtensionMessage)
-              .catch(() => {});
-          }
-        })();
-        sendResponse({ ok: true });
-        return false;
+        void cancelActiveScan().finally(() => {
+          sendResponse({ ok: true });
+        });
+        return true;
       }
 
       if (message.type === 'OPEN_LOGIN_POPUP') {
@@ -263,6 +318,7 @@ export default defineBackground(() => {
       }
 
       if (message.type === 'CROP_SELECTED') {
+        activeScanTabId = null;
         void (async () => {
           const pending = await readPendingCapture();
           await clearPendingCapture();
@@ -298,6 +354,8 @@ export default defineBackground(() => {
       }
 
       if (message.type === 'CROP_CANCELLED') {
+        activeScanToken += 1;
+        activeScanTabId = null;
         void clearPendingCapture();
         sendResponse({ ok: true });
         return false;

@@ -1,6 +1,7 @@
 import type { ExtensionMessage } from '../lib/messages';
 
 const HOST_ID = '__pokemon_card_identifier_overlay__';
+const CANCEL_EVENT = '__pci_cancel_scan__';
 
 interface CardRect {
   x: number;
@@ -68,7 +69,8 @@ function findCardRectAtPoint(
  * - 支持点击定起点、移动后再点击定终点（两点框选）
  */
 export default defineUnlistedScript(() => {
-  // 若已有旧遮罩，先移除再重建
+  // 若已有旧遮罩，先派发清理事件卸载旧监听器再移除 DOM
+  window.dispatchEvent(new CustomEvent(CANCEL_EVENT));
   document.getElementById(HOST_ID)?.remove();
 
   const host = document.createElement('div');
@@ -229,6 +231,8 @@ export default defineUnlistedScript(() => {
     }
   };
 
+  let cleanedUp = false;
+
   const onRuntimeMessage = (message: ExtensionMessage) => {
     if (message.type === 'CANCEL_SCAN') {
       cleanup();
@@ -236,13 +240,17 @@ export default defineUnlistedScript(() => {
   };
 
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     if (hoverRafId != null) {
       cancelAnimationFrame(hoverRafId);
       hoverRafId = null;
     }
     window.removeEventListener('keydown', onKeyDown, true);
+    document.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('mousemove', onMouseMove, true);
     window.removeEventListener('mouseup', onMouseUp, true);
+    window.removeEventListener(CANCEL_EVENT, cleanup);
     chrome.runtime.onMessage.removeListener(onRuntimeMessage);
     host.remove();
   };
@@ -272,9 +280,10 @@ export default defineUnlistedScript(() => {
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' || event.code === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       cancel();
     }
   };
@@ -392,7 +401,9 @@ export default defineUnlistedScript(() => {
   };
 
   window.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('mousemove', onMouseMove, true);
   window.addEventListener('mouseup', onMouseUp, true);
+  window.addEventListener(CANCEL_EVENT, cleanup);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 });

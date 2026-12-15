@@ -4,6 +4,21 @@ All notable changes to **Pokemon Card Scanner** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-15
+
+### Added
+- Automatically attach the active tab's URL as `sourceUrl` when creating a new Template draft from the Side Panel.
+- Added shadcn `Kbd` / `KbdGroup` keycaps with OS-aware shortcut icons (macOS modifier icons vs. Windows/Linux key labels) synced with Chrome's configured shortcut.
+- Added local account cache (stale-while-revalidate) so reopening the Side Panel displays your session, Binders, and Templates immediately while refreshing silently in the background.
+- Added loading feedback (`Signing in…` / `Waiting for sign-in…`) when opening the BinderPage sign-in popup.
+
+### Changed
+- Decoupled selecting or creating a Binder / Template from adding cards—creating a new Binder or Template now creates an empty target without accidentally carrying over the previously scanned card.
+- Removed the redundant Enter icon from the **Add & Scan Next** button while keeping the `Enter` keyboard shortcut active.
+
+### Fixed
+- Fixed race conditions when pressing `ESC` immediately after clicking **Scan Card** by adding scan generation tokens, capture-phase `Escape` handling, and an `executeScript` overlay teardown fallback.
+
 ## [0.1.1] - 2026-12-15
 
 ### Added

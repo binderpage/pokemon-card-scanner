@@ -187,12 +187,13 @@ export async function appendCardsToTemplateDraft(input: {
   return (await res.json()) as TemplateDraftMutationResult;
 }
 
-/** 新建模板草稿（支持指定 cols×rows 网格，并可同时写入已识别卡牌）。 */
+/** 新建模板草稿（支持指定 cols×rows 网格，并可同时写入已识别卡牌与来源链接）。 */
 export async function createTemplateDraftWithCards(input: {
   title: string;
   cols: number;
   rows: number;
   cards: CardRefPayload[];
+  sourceUrl?: string;
 }): Promise<TemplateDraftMutationResult> {
   const res = await fetch(`${SITE_BASE_URL}/api/templates`, {
     method: 'POST',
@@ -203,6 +204,7 @@ export async function createTemplateDraftWithCards(input: {
       cols: input.cols,
       rows: input.rows,
       cards: input.cards,
+      ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
       source: EXTENSION_SOURCE,
     }),
   });

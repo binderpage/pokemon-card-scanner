@@ -16,6 +16,7 @@ export interface CapturedCropPayload {
 
 export type ExtensionMessage =
   | { type: 'START_SCAN' }
+  | { type: 'SCAN_STARTED' }
   | { type: 'CANCEL_SCAN' }
   | {
       type: 'CROP_SELECTED';
