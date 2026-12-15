@@ -4,6 +4,16 @@ All notable changes to **Pokemon Card Scanner** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-15
+
+### Added
+- **Add & Scan Next** primary action (with `Enter` shortcut) to save a recognized card to the selected Binder or Template and immediately launch the next scan, alongside a standalone **Add** button.
+
+### Fixed
+- Fixed `Alt+Shift+P` (`⌥+⇧+P` on Mac) failing to open the Chrome Side Panel by invoking `chrome.sidePanel.open()` synchronously within the user gesture stack and listening inside the Side Panel.
+- Fixed pressing `ESC` after clicking **Scan Card** not dismissing the webpage crop overlay when keyboard focus remains in the Side Panel.
+- Eliminated brief loading flickers after adding a card by updating binder/template card counts optimistically and refreshing account data silently.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
