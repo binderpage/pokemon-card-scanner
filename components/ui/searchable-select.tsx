@@ -147,7 +147,7 @@ export function SearchableSelect({
             </div>
 
             {/* 匹配结果 / 新建入口 */}
-            <div className="max-h-64 overflow-y-auto p-1">
+            <div className="max-h-80 overflow-y-auto p-1">
               {filtered.length > 0 ? (
                 filtered.map((opt) => {
                   const isSelected = opt.value === value;

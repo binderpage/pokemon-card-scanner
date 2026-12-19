@@ -37,8 +37,8 @@ export default defineConfig({
     commands: {
       'scan-card': {
         suggested_key: {
-          default: 'Alt+Shift+P',
-          mac: 'Alt+Shift+P',
+          default: 'Alt+Shift+A',
+          mac: 'Alt+Shift+A',
         },
         description: 'Select and identify a Pokémon card on the current page',
       },

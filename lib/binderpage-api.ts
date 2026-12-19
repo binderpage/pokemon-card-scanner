@@ -1,4 +1,9 @@
 import { EXTENSION_SOURCE, SITE_BASE_URL } from './config';
+import type {
+  PlacedCard,
+  StoredTemplateItem,
+  TemplateGridItem,
+} from './template-grid';
 
 export interface BinderPageUser {
   id: string;
@@ -47,6 +52,48 @@ export interface RemoteTemplateDraft {
 
 export interface TemplateDraftsResponse {
   items: RemoteTemplateDraft[];
+}
+
+export interface TemplateDraftDetail {
+  id: string;
+  title: string;
+  cols: number;
+  rows: number;
+  sourceUrl: string | null;
+  isPro: boolean;
+  cardCount: number;
+  emptySlots: number;
+  editUrl: string;
+  updatedAt: string;
+  items: TemplateGridItem[];
+}
+
+export interface SaveTemplateItemsResult {
+  id: string;
+  status: 'draft';
+  cardCount: number;
+  emptySlots: number;
+  editUrl: string;
+  updatedAt: string;
+  items: TemplateGridItem[];
+}
+
+export interface PlaceTemplateCardResult {
+  id: string;
+  status: 'draft';
+  itemId: string;
+  x: number;
+  y: number;
+  cardId: number;
+  cardCount: number;
+  emptySlots: number;
+  editUrl: string;
+  updatedAt: string;
+}
+
+export interface UploadSlotImageResult {
+  card: PlacedCard;
+  originalKey: string | null;
 }
 
 export interface CardRefPayload {
@@ -124,6 +171,102 @@ export async function fetchTemplateDrafts(): Promise<TemplateDraftsResponse | nu
   if (res.status === 401) return null;
   if (!res.ok) throw await parseError(res);
   return (await res.json()) as TemplateDraftsResponse;
+}
+
+/** 读取指定模板草稿的水合卡位详情。 */
+export async function fetchTemplateDraftDetail(
+  draftId: string
+): Promise<TemplateDraftDetail | null> {
+  const res = await fetch(
+    `${SITE_BASE_URL}/api/templates?draftId=${encodeURIComponent(draftId)}`,
+    {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+    }
+  );
+  if (res.status === 401) return null;
+  if (!res.ok) throw await parseError(res);
+  const data = (await res.json()) as Partial<TemplateDraftDetail>;
+  if (typeof data.id !== 'string' || !Array.isArray(data.items)) {
+    throw new ApiRequestError(
+      'Template grid API is not available on this server yet. Please deploy the latest BinderPage backend.',
+      501,
+      'UNSUPPORTED_API'
+    );
+  }
+  return data as TemplateDraftDetail;
+}
+
+/** 保存模板草稿的完整卡位布局（拖拽交换、合并缩放、移除、自定义图裁剪）。 */
+export async function saveTemplateDraftItems(input: {
+  templateId: string;
+  items: StoredTemplateItem[];
+}): Promise<SaveTemplateItemsResult> {
+  const res = await fetch(`${SITE_BASE_URL}/api/templates`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'save_items',
+      templateId: input.templateId,
+      items: input.items,
+    }),
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()) as SaveTemplateItemsResult;
+}
+
+/** 将识别出的卡牌直接放入草稿的指定槽位（轻量回包，不重查整页卡面）。 */
+export async function placeCardInTemplateSlot(input: {
+  templateId: string;
+  itemId: string;
+  x?: number;
+  y?: number;
+  card: CardRefPayload;
+}): Promise<PlaceTemplateCardResult> {
+  const res = await fetch(`${SITE_BASE_URL}/api/templates`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'place_card',
+      templateId: input.templateId,
+      itemId: input.itemId,
+      ...(input.x != null ? { x: input.x } : {}),
+      ...(input.y != null ? { y: input.y } : {}),
+      card: input.card,
+    }),
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()) as PlaceTemplateCardResult;
+}
+
+/** 上传模板槽位自定义图（裁剪成品图 + 可选原图）到 R2（需 Pro）。 */
+export async function uploadTemplateSlotImage(input: {
+  file: File;
+  originalFile?: File | null;
+  originalKey?: string | null;
+  name?: string;
+}): Promise<UploadSlotImageResult> {
+  const fd = new FormData();
+  fd.append('file', input.file);
+  if (input.originalFile) {
+    fd.append('originalFile', input.originalFile);
+  }
+  if (input.originalKey) {
+    fd.append('originalKey', input.originalKey);
+  }
+  if (input.name) {
+    fd.append('name', input.name);
+  }
+  const res = await fetch(`${SITE_BASE_URL}/api/templates`, {
+    method: 'POST',
+    credentials: 'include',
+    body: fd,
+  });
+  if (!res.ok) throw await parseError(res);
+  return (await res.json()) as UploadSlotImageResult;
 }
 
 /** 将识别出的卡牌追加到指定卡册末尾空槽位。 */

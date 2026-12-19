@@ -140,3 +140,12 @@
     font-weight: 400;
   }
 }
+
+/* 与主站 binderpage/src/custom.css 保持一致：暗色主题下将 react-grid-layout 缩放把手切为浅色描边 */
+.dark [data-page-surface="theme"]
+  .binder-grid
+  .react-grid-item
+  > .react-resizable-handle::after {
+  border-right-color: rgba(255, 255, 255, 0.55);
+  border-bottom-color: rgba(255, 255, 255, 0.55);
+}

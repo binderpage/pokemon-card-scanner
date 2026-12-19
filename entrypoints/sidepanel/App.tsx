@@ -1,20 +1,21 @@
 import {
-  IconArrowBigUp,
   IconBook2,
   IconCheck,
-  IconChevronUp,
-  IconCommand,
   IconCopy,
-  IconCornerDownLeft,
   IconExternalLink,
   IconFocus2,
   IconLayoutGrid,
   IconLoader2,
   IconLogout,
-  IconOption,
   IconUser,
+  IconX,
 } from '@tabler/icons-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type CropStateValue,
+  ImageCropDialog,
+} from '@/components/template/image-crop-dialog';
+import { TemplateGridEditor } from '@/components/template/template-grid-editor';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -27,7 +28,8 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
-import { Kbd, KbdGroup } from '@/components/ui/kbd';
+import { GridSizePicker } from '@/components/ui/grid-size-picker';
+import { ShortcutKeycaps } from '@/components/ui/shortcut-keycaps';
 import {
   SearchableSelect,
   type SearchableOption,
@@ -41,13 +43,27 @@ import {
   type RemoteTemplateDraft,
   type TemplateDraftMutationResult,
   appendCardsToBinder,
-  appendCardsToTemplateDraft,
   createBinderWithCards,
   createTemplateDraftWithCards,
   fetchSessionAndBinders,
+  fetchTemplateDraftDetail,
   fetchTemplateDrafts,
+  placeCardInTemplateSlot,
+  saveTemplateDraftItems,
   signOutSession,
+  uploadTemplateSlotImage,
 } from '@/lib/binderpage-api';
+import {
+  type TemplateGridItem,
+  clearItemCard,
+  compressOriginalToDataUrl,
+  dataUrlToFile,
+  resolveOriginalImageUrl,
+  serializeTemplateItems,
+  slotAspectRatio,
+  validateImageFile,
+  withEmptyItems,
+} from '@/lib/template-grid';
 import {
   type IndexedCardMeta,
   extractFingerprintFromSource,
@@ -84,9 +100,47 @@ interface CachedAccountData {
   drafts: RemoteTemplateDraft[];
 }
 
+interface LastPlacedSlot {
+  templateId: string;
+  itemId: string;
+  x: number;
+  y: number;
+  slotNumber: number;
+  prevCard?: TemplateGridItem['card'];
+  prevCrop?: TemplateGridItem['crop'];
+  prevCount?: number;
+}
+
 const SELECTION_STORAGE_KEY = 'pci_last_target_v1';
 const ACCOUNT_CACHE_KEY = 'pci_account_cache_v1';
 const PENDING_SCAN_RESULT_KEY = 'pci_pending_scan_result_v1';
+
+/** 按阅读顺序（从上到下、从左到右）查找下一个空卡槽；若传入 afterPos 则优先找其后的空槽，否则回绕到首个空槽。 */
+function findNextEmptySlot(
+  items: TemplateGridItem[],
+  afterPos?: { x: number; y: number }
+): TemplateGridItem | null {
+  const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+  if (afterPos) {
+    const after = sorted.find(
+      (item) =>
+        !item.card &&
+        (item.y > afterPos.y || (item.y === afterPos.y && item.x > afterPos.x))
+    );
+    if (after) return after;
+  }
+  return sorted.find((item) => !item.card) ?? null;
+}
+
+/** 计算指定卡槽按阅读顺序的 1-based 编号，与 TemplateGridEditor 内显示保持一致。 */
+function slotDisplayNumber(
+  items: TemplateGridItem[],
+  itemId: string
+): number | null {
+  const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+  const idx = sorted.findIndex((item) => item.i === itemId);
+  return idx >= 0 ? idx + 1 : null;
+}
 
 function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -98,124 +152,6 @@ function isMacPlatform(): boolean {
   return (
     /mac|iphone|ipad|ipod/i.test(platform) ||
     /Mac OS X/i.test(navigator.userAgent)
-  );
-}
-
-type ShortcutToken =
-  | { kind: 'option' }
-  | { kind: 'shift' }
-  | { kind: 'command' }
-  | { kind: 'control' }
-  | { kind: 'enter' }
-  | { kind: 'text'; label: string };
-
-function parseShortcutTokens(shortcut: string, isMac: boolean): ShortcutToken[] {
-  const raw = shortcut.trim();
-  if (!raw) return [];
-
-  // Chrome 在 macOS 上返回的快捷键常为连写符号（如 "⌥⇧P"、"⌘⇧P"），Windows/Linux 则为 "Alt+Shift+P"
-  const parts = raw.includes('+')
-    ? raw
-        .split('+')
-        .map((part) => part.trim())
-        .filter(Boolean)
-    : Array.from(raw).reduce<string[]>((acc, ch) => {
-        if ('⌘⌥⇧⌃↵'.includes(ch)) {
-          acc.push(ch);
-        } else {
-          const prev = acc[acc.length - 1];
-          if (prev && !'⌘⌥⇧⌃↵'.includes(prev)) {
-            acc[acc.length - 1] = prev + ch;
-          } else {
-            acc.push(ch);
-          }
-        }
-        return acc;
-      }, []);
-
-  return parts.map((part): ShortcutToken => {
-    const lower = part.toLowerCase();
-    if (part === '⌥' || lower === 'option' || (isMac && lower === 'alt')) {
-      return { kind: 'option' };
-    }
-    if (part === '⇧' || (isMac && lower === 'shift')) {
-      return { kind: 'shift' };
-    }
-    if (part === '⌘' || lower === 'command' || lower === 'cmd' || lower === 'meta') {
-      return { kind: 'command' };
-    }
-    if (part === '⌃' || (isMac && (lower === 'ctrl' || lower === 'control' || lower === 'macctrl'))) {
-      return { kind: 'control' };
-    }
-    if (part === '↵' || (isMac && (lower === 'enter' || lower === 'return'))) {
-      return { kind: 'enter' };
-    }
-    return { kind: 'text', label: part };
-  });
-}
-
-function ShortcutKeycaps({
-  shortcut,
-  isMac,
-  kbdClassName,
-  className,
-  title,
-}: {
-  shortcut: string;
-  isMac: boolean;
-  kbdClassName?: string;
-  className?: string;
-  title?: string;
-}) {
-  const tokens = parseShortcutTokens(shortcut, isMac);
-  return (
-    <KbdGroup className={className} title={title}>
-      {tokens.map((token, idx) => {
-        if (token.kind === 'option') {
-          return (
-            <Kbd key={`opt-${idx}`} className={kbdClassName} aria-label="Option">
-              <IconOption stroke={2} />
-            </Kbd>
-          );
-        }
-        if (token.kind === 'shift') {
-          return (
-            <Kbd key={`shift-${idx}`} className={kbdClassName} aria-label="Shift">
-              <IconArrowBigUp stroke={2} />
-            </Kbd>
-          );
-        }
-        if (token.kind === 'command') {
-          return (
-            <Kbd key={`cmd-${idx}`} className={kbdClassName} aria-label="Command">
-              <IconCommand stroke={2} />
-            </Kbd>
-          );
-        }
-        if (token.kind === 'control') {
-          return (
-            <Kbd key={`ctrl-${idx}`} className={kbdClassName} aria-label="Control">
-              <IconChevronUp stroke={2} />
-            </Kbd>
-          );
-        }
-        if (token.kind === 'enter') {
-          return (
-            <Kbd key={`enter-${idx}`} className={kbdClassName} aria-label="Return">
-              <IconCornerDownLeft stroke={2} />
-            </Kbd>
-          );
-        }
-        return (
-          <Kbd
-            key={`txt-${idx}-${token.label}`}
-            className={cn(token.label.length > 1 && 'px-1.5', kbdClassName)}
-          >
-            {token.label}
-          </Kbd>
-        );
-      })}
-    </KbdGroup>
   );
 }
 
@@ -356,10 +292,70 @@ export default function App() {
   const [templateResult, setTemplateResult] =
     useState<TemplateDraftMutationResult | null>(null);
 
+  // Template Grid Editor, Direct-Place & Image Crop
+  const [draftItems, setDraftItems] = useState<TemplateGridItem[]>([]);
+  const draftItemsRef = useRef<TemplateGridItem[]>([]);
+  draftItemsRef.current = draftItems;
+  const draftFetchSeqRef = useRef(0);
+  const draftSaveSeqRef = useRef(0);
+  const draftMutationQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueDraftMutation = useCallback((task: () => Promise<void>) => {
+    const next = draftMutationQueueRef.current.then(task, task);
+    draftMutationQueueRef.current = next.catch(() => {});
+    return next;
+  }, []);
+  const [draftLoading, setDraftLoading] = useState(false);
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [uploadingItemId, setUploadingItemId] = useState<string | null>(null);
+  const [targetSlotId, setTargetSlotId] = useState<string | null>(null);
+  const [lastPlacedSlot, setLastPlacedSlot] = useState<LastPlacedSlot | null>(
+    null
+  );
+  const lastPlacedSlotRef = useRef<LastPlacedSlot | null>(null);
+  lastPlacedSlotRef.current = lastPlacedSlot;
+  const pendingScanSlotRef = useRef<TemplateGridItem | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadTargetItemRef = useRef<TemplateGridItem | null>(null);
+  const [cropSession, setCropSession] = useState<{
+    item: TemplateGridItem;
+    imageSrc: string;
+    originalDataUrl: string | null;
+    originalKey: string | null;
+    name: string;
+    aspect: number;
+    initialCrop?: CropStateValue;
+  } | null>(null);
+
   const isMac = useMemo(() => isMacPlatform(), []);
   const [scanShortcut, setScanShortcut] = useState(
-    isMac ? '⌥⇧P' : 'Alt+Shift+P'
+    isMac ? '⌥⇧A' : 'Alt+Shift+A'
   );
+
+  const selectedBinder = useMemo(
+    () => authData?.items.find((b) => b.id === selectedBinderId) ?? null,
+    [authData, selectedBinderId]
+  );
+
+  const selectedDraft = useMemo(
+    () => drafts.find((d) => d.id === selectedTemplateId) ?? null,
+    [drafts, selectedTemplateId]
+  );
+
+  const isTemplateWorkbench = Boolean(authData && targetMode === 'template');
+
+  // 供异步识卡回调读取最新模板上下文，避免闭包陈旧值
+  const templateContextRef = useRef({
+    isTemplateWorkbench,
+    selectedDraft,
+    targetSlotId,
+  });
+  templateContextRef.current = {
+    isTemplateWorkbench,
+    selectedDraft,
+    targetSlotId,
+  };
 
   // 读取 Chrome 实际绑定的快捷键（自动适配系统符号及用户在 chrome://extensions/shortcuts 里的自定义键位）
   useEffect(() => {
@@ -425,14 +421,14 @@ export default function App() {
         fetchTemplateDrafts(),
       ]);
       setAuthData(bindersRes);
-      const draftItems = draftsRes?.items ?? [];
-      setDrafts(draftItems);
+      const nextDrafts = draftsRes?.items ?? [];
+      setDrafts(nextDrafts);
 
       if (bindersRes) {
         void chrome.storage.local.set({
           [ACCOUNT_CACHE_KEY]: {
             authData: bindersRes,
-            drafts: draftItems,
+            drafts: nextDrafts,
           } satisfies CachedAccountData,
         });
       } else {
@@ -454,12 +450,12 @@ export default function App() {
         setSelectedBinderId('');
       }
 
-      if (draftItems.length > 0) {
+      if (nextDrafts.length > 0) {
         setSelectedTemplateId((prev) => {
-          if (prev && draftItems.some((d) => d.id === prev)) {
+          if (prev && nextDrafts.some((d) => d.id === prev)) {
             return prev;
           }
-          return draftItems[0]?.id ?? '';
+          return nextDrafts[0]?.id ?? '';
         });
       } else {
         setSelectedTemplateId('');
@@ -483,13 +479,224 @@ export default function App() {
     });
   }, [storageReady, refreshAccountData]);
 
+  /** 模板模式下：扫描命中后立即乐观落位（0ms 上屏），后台同步落库并在失败时自动回滚。 */
+  const placeMatchIntoTemplateSlot = useCallback(
+    async (
+      draft: RemoteTemplateDraft,
+      targetSlot: TemplateGridItem,
+      match: DisplayMatch,
+      cardLocale: CardLocale,
+      opts: {
+        isHotSwap: boolean;
+        prevSnapshot?: {
+          prevCard?: TemplateGridItem['card'];
+          prevCrop?: TemplateGridItem['crop'];
+          prevCount?: number;
+        };
+      }
+    ) => {
+      const saveSeq = ++draftSaveSeqRef.current;
+      const prevItems = draftItemsRef.current;
+      const prevTargetSlotId = templateContextRef.current.targetSlotId;
+      const prevLastPlaced = lastPlacedSlotRef.current;
+      const wasEmpty = !targetSlot.card;
+
+      // 1. 立即用本地识别出的卡面信息乐观落位，不等后端往返
+      const optimisticCard = {
+        id: -saveSeq,
+        name: match.meta.name,
+        image: cardImageUrl(match.externalId, cardLocale),
+        setName: match.meta.setName,
+        number: match.meta.number,
+        rarity: match.meta.rarity ?? null,
+      };
+      const optimisticItems = prevItems.map((it) =>
+        it.i === targetSlot.i
+          ? {
+              ...it,
+              card: optimisticCard,
+              crop: undefined,
+              count: undefined,
+            }
+          : it
+      );
+      draftItemsRef.current = optimisticItems;
+      setDraftItems(optimisticItems);
+
+      const optimisticSlotNumber =
+        slotDisplayNumber(optimisticItems, targetSlot.i) ?? 1;
+      const optimisticLastPlaced: LastPlacedSlot = {
+        templateId: draft.id,
+        itemId: targetSlot.i,
+        x: targetSlot.x,
+        y: targetSlot.y,
+        slotNumber: optimisticSlotNumber,
+        prevCard: opts.isHotSwap
+          ? opts.prevSnapshot?.prevCard
+          : targetSlot.card,
+        prevCrop: opts.isHotSwap
+          ? opts.prevSnapshot?.prevCrop
+          : targetSlot.crop,
+        prevCount: opts.isHotSwap
+          ? opts.prevSnapshot?.prevCount
+          : targetSlot.count,
+      };
+      lastPlacedSlotRef.current = optimisticLastPlaced;
+      setLastPlacedSlot(optimisticLastPlaced);
+
+      if (!opts.isHotSwap) {
+        const nextEmpty = findNextEmptySlot(optimisticItems, {
+          x: targetSlot.x,
+          y: targetSlot.y,
+        });
+        setTargetSlotId(nextEmpty?.i ?? null);
+      }
+
+      if (wasEmpty) {
+        setDrafts((prev) =>
+          prev.map((d) =>
+            d.id === draft.id
+              ? {
+                  ...d,
+                  cardCount: d.cardCount + 1,
+                  emptySlots: Math.max(0, d.emptySlots - 1),
+                }
+              : d
+          )
+        );
+      }
+
+      setActionError(null);
+      setTemplateResult(null);
+
+      // 2. 串行排队写入服务端，防止连续快扫并发覆盖 D1，并按乐观 ID 静默回填真实 cardId
+      await enqueueDraftMutation(async () => {
+        try {
+          const res = await placeCardInTemplateSlot({
+            templateId: draft.id,
+            itemId: targetSlot.i,
+            x: targetSlot.x,
+            y: targetSlot.y,
+            card: { locale: cardLocale, externalId: match.externalId },
+          });
+
+          const stillOnDraft =
+            templateContextRef.current.selectedDraft?.id === draft.id;
+
+          if (stillOnDraft) {
+            const syncedItems = draftItemsRef.current.map((it) => {
+              if (it.card?.id !== optimisticCard.id) return it;
+              return {
+                ...it,
+                i: res.itemId || it.i,
+                card: {
+                  ...it.card,
+                  id: res.cardId,
+                },
+              };
+            });
+            draftItemsRef.current = syncedItems;
+            setDraftItems(syncedItems);
+
+            if (saveSeq === draftSaveSeqRef.current) {
+              const placedItem =
+                syncedItems.find((it) => it.i === res.itemId) ??
+                syncedItems.find((it) => it.x === res.x && it.y === res.y);
+              if (placedItem) {
+                const syncedLastPlaced: LastPlacedSlot = {
+                  ...optimisticLastPlaced,
+                  itemId: placedItem.i,
+                  x: placedItem.x,
+                  y: placedItem.y,
+                  slotNumber:
+                    slotDisplayNumber(syncedItems, placedItem.i) ??
+                    optimisticSlotNumber,
+                };
+                lastPlacedSlotRef.current = syncedLastPlaced;
+                setLastPlacedSlot(syncedLastPlaced);
+              }
+            }
+          }
+
+          if (saveSeq === draftSaveSeqRef.current || !stillOnDraft) {
+            setDrafts((prev) =>
+              prev.map((d) =>
+                d.id === draft.id
+                  ? {
+                      ...d,
+                      cardCount: res.cardCount,
+                      emptySlots: res.emptySlots,
+                      updatedAt: res.updatedAt,
+                    }
+                  : d
+              )
+            );
+          }
+        } catch (err) {
+          const stillOnDraft =
+            templateContextRef.current.selectedDraft?.id === draft.id;
+          // 按乐观临时 ID 精准回滚该槽位，避免吞错或误伤后续已成功的快扫槽位
+          if (stillOnDraft) {
+            const rolledBackItems = draftItemsRef.current.map((it) => {
+              if (it.card?.id !== optimisticCard.id) return it;
+              if (targetSlot.card) {
+                return {
+                  ...it,
+                  card: targetSlot.card,
+                  crop: targetSlot.crop,
+                  count: targetSlot.count,
+                };
+              }
+              const { card: _c, crop: _cr, count: _cnt, ...rest } = it;
+              return rest;
+            });
+            draftItemsRef.current = rolledBackItems;
+            setDraftItems(rolledBackItems);
+
+            if (saveSeq === draftSaveSeqRef.current) {
+              lastPlacedSlotRef.current = prevLastPlaced;
+              setLastPlacedSlot(prevLastPlaced);
+              setTargetSlotId(prevTargetSlotId);
+            }
+          }
+          if (wasEmpty) {
+            setDrafts((prev) =>
+              prev.map((d) =>
+                d.id === draft.id
+                  ? {
+                      ...d,
+                      cardCount: Math.max(0, d.cardCount - 1),
+                      emptySlots: d.emptySlots + 1,
+                    }
+                  : d
+              )
+            );
+          }
+          if (err instanceof ApiRequestError && err.status === 401) {
+            setAuthData(null);
+            setDrafts([]);
+          }
+          setActionError(
+            err instanceof Error ? err.message : 'Failed to place card in slot'
+          );
+        }
+      });
+    },
+    [enqueueDraftMutation]
+  );
+
   const runMatchWithFingerprint = useCallback(
-    async (fp: Float32Array, targetLocale: CardLocale) => {
+    async (
+      fp: Float32Array,
+      targetLocale: CardLocale,
+      reason: 'scan' | 'locale' = 'scan'
+    ) => {
       setMatching(true);
       setScanError(null);
       setActionError(null);
       setBinderResult(null);
       setTemplateResult(null);
+      let resolved: DisplayMatch[] = [];
       try {
         const started = performance.now();
         const index = await loadFingerprintIndex(targetLocale);
@@ -497,7 +704,6 @@ export default function App() {
         setElapsedMs(Math.round(performance.now() - started));
         setIndexCount(index.count);
 
-        const resolved: DisplayMatch[] = [];
         for (const item of rawMatches) {
           const meta = index.cardsById.get(item.externalId);
           if (meta) {
@@ -517,11 +723,75 @@ export default function App() {
             ? err.message
             : `Failed to load ${targetLocale.toUpperCase()} card index`
         );
+        return;
       } finally {
         setMatching(false);
       }
+
+      const {
+        isTemplateWorkbench: inTemplate,
+        selectedDraft: curDraft,
+        targetSlotId: curTargetId,
+      } = templateContextRef.current;
+
+      if (!inTemplate || !curDraft || !resolved[0]) return;
+
+      if (reason === 'scan') {
+        const requested = pendingScanSlotRef.current;
+        pendingScanSlotRef.current = null;
+        const currentItems = draftItemsRef.current;
+        const targetSlot =
+          (requested
+            ? (currentItems.find((it) => it.i === requested.i) ??
+              currentItems.find(
+                (it) => it.x === requested.x && it.y === requested.y
+              ))
+            : null) ??
+          (curTargetId
+            ? currentItems.find((it) => it.i === curTargetId && !it.card)
+            : null) ??
+          findNextEmptySlot(currentItems);
+
+        if (!targetSlot) {
+          setActionError(
+            'Template draft is full — hover a slot and click Rescan to replace it.'
+          );
+          return;
+        }
+        await placeMatchIntoTemplateSlot(
+          curDraft,
+          targetSlot,
+          resolved[0],
+          targetLocale,
+          { isHotSwap: false }
+        );
+      } else if (reason === 'locale') {
+        const activePlaced = lastPlacedSlotRef.current;
+        if (!activePlaced || activePlaced.templateId !== curDraft.id) return;
+        const currentItems = draftItemsRef.current;
+        const targetSlot =
+          currentItems.find((it) => it.i === activePlaced.itemId) ??
+          currentItems.find(
+            (it) => it.x === activePlaced.x && it.y === activePlaced.y
+          );
+        if (!targetSlot) return;
+        await placeMatchIntoTemplateSlot(
+          curDraft,
+          targetSlot,
+          resolved[0],
+          targetLocale,
+          {
+            isHotSwap: true,
+            prevSnapshot: {
+              prevCard: activePlaced.prevCard,
+              prevCrop: activePlaced.prevCrop,
+              prevCount: activePlaced.prevCount,
+            },
+          }
+        );
+      }
     },
-    []
+    [placeMatchIntoTemplateSlot]
   );
 
   const processScanPayload = useCallback(
@@ -532,8 +802,9 @@ export default function App() {
         const { canvas } = await cropCapturedPayload(payload);
         const fp = extractFingerprintFromSource(canvas);
         lastFingerprintRef.current = fp;
-        await runMatchWithFingerprint(fp, locale);
+        await runMatchWithFingerprint(fp, locale, 'scan');
       } catch (err) {
+        pendingScanSlotRef.current = null;
         setScanError(
           err instanceof Error ? err.message : 'Failed to process crop'
         );
@@ -572,9 +843,16 @@ export default function App() {
         void processScanPayload(msg.payload);
       } else if (msg.type === 'SCAN_ERROR') {
         setScanning(false);
+        pendingScanSlotRef.current = null;
         setScanError(msg.message);
       } else if (msg.type === 'CROP_CANCELLED') {
         setScanning(false);
+        pendingScanSlotRef.current = null;
+        if (templateContextRef.current.isTemplateWorkbench) {
+          setTargetSlotId(findNextEmptySlot(draftItemsRef.current)?.i ?? null);
+        } else {
+          setTargetSlotId(null);
+        }
       } else if (msg.type === 'AUTH_COMPLETED') {
         void refreshAccountData().finally(() => {
           setLoggingIn(false);
@@ -588,6 +866,7 @@ export default function App() {
 
   const handleStartScan = () => {
     setScanError(null);
+    setActionError(null);
     setScanning(true);
     chrome.runtime.sendMessage({
       type: 'START_SCAN',
@@ -597,7 +876,11 @@ export default function App() {
   const handleLocaleSwitch = (nextLocale: CardLocale) => {
     setLocale(nextLocale);
     if (lastFingerprintRef.current) {
-      void runMatchWithFingerprint(lastFingerprintRef.current, nextLocale);
+      void runMatchWithFingerprint(
+        lastFingerprintRef.current,
+        nextLocale,
+        'locale'
+      );
     }
   };
 
@@ -618,6 +901,11 @@ export default function App() {
       void chrome.storage.local.remove(ACCOUNT_CACHE_KEY);
       setAuthData(null);
       setDrafts([]);
+      setDraftItems([]);
+      setTargetSlotId(null);
+      setLastPlacedSlot(null);
+      pendingScanSlotRef.current = null;
+      setCropSession(null);
       setBinderResult(null);
       setTemplateResult(null);
       setAvatarFailed(false);
@@ -649,15 +937,74 @@ export default function App() {
     window.setTimeout(() => setCopiedId(false), 1500);
   };
 
-  const selectedBinder = useMemo(
-    () => authData?.items.find((b) => b.id === selectedBinderId) ?? null,
-    [authData, selectedBinderId]
+  // 加载当前选中模板草稿的水合卡位，供网格编辑器实时展示与编辑（带请求序号防快速切换竞态）
+  const loadSelectedDraftDetail = useCallback(
+    async (draftId: string, silent = false) => {
+      const seq = ++draftFetchSeqRef.current;
+      if (!draftId) {
+        setDraftItems([]);
+        setTargetSlotId(null);
+        setDraftLoading(false);
+        return;
+      }
+      if (!silent) setDraftLoading(true);
+      try {
+        const detail = await fetchTemplateDraftDetail(draftId);
+        if (seq !== draftFetchSeqRef.current) return;
+        if (!detail) {
+          setDraftItems([]);
+          setTargetSlotId(null);
+          return;
+        }
+        const normalized = withEmptyItems(detail.items, {
+          cols: detail.cols,
+          rows: detail.rows,
+        });
+        setDraftItems(normalized);
+        if (!silent && !pendingScanSlotRef.current) {
+          setTargetSlotId(findNextEmptySlot(normalized)?.i ?? null);
+        }
+        setDrafts((prev) =>
+          prev.map((d) =>
+            d.id === detail.id
+              ? {
+                  ...d,
+                  cardCount: detail.cardCount,
+                  emptySlots: detail.emptySlots,
+                  updatedAt: detail.updatedAt,
+                }
+              : d
+          )
+        );
+      } catch (err) {
+        if (seq !== draftFetchSeqRef.current) return;
+        if (!silent) {
+          setActionError(
+            err instanceof Error ? err.message : 'Failed to load template grid'
+          );
+        }
+      } finally {
+        if (!silent && seq === draftFetchSeqRef.current) {
+          setDraftLoading(false);
+        }
+      }
+    },
+    []
   );
 
-  const selectedDraft = useMemo(
-    () => drafts.find((d) => d.id === selectedTemplateId) ?? null,
-    [drafts, selectedTemplateId]
-  );
+  const authUserId = authData?.user.id ?? null;
+  useEffect(() => {
+    draftSaveSeqRef.current += 1;
+    setDraftSaving(false);
+    setTargetSlotId(null);
+    setLastPlacedSlot(null);
+    pendingScanSlotRef.current = null;
+    if (!authUserId || targetMode !== 'template' || !selectedTemplateId) {
+      if (!selectedTemplateId) setDraftItems([]);
+      return;
+    }
+    void loadSelectedDraftDetail(selectedTemplateId);
+  }, [authUserId, targetMode, selectedTemplateId, loadSelectedDraftDetail]);
 
   const binderOptions = useMemo<SearchableOption[]>(
     () =>
@@ -729,47 +1076,380 @@ export default function App() {
     }
   };
 
-  const addCardToTemplate = async (
-    templateId: string,
-    options?: { scanNext?: boolean }
-  ) => {
-    if (!activeMatch) return;
-    setSubmitting(true);
-    setActionError(null);
+  const persistDraftItems = useCallback(
+    async (nextItems: TemplateGridItem[]) => {
+      if (!selectedDraft) return;
+      const targetDraft = selectedDraft;
+      const saveSeq = ++draftSaveSeqRef.current;
+      const prevItems = draftItemsRef.current;
+      const normalized = withEmptyItems(nextItems, {
+        cols: targetDraft.cols,
+        rows: targetDraft.rows,
+      });
+      draftItemsRef.current = normalized;
+      setDraftItems(normalized);
+      setDraftSaving(true);
+      setActionError(null);
+      await enqueueDraftMutation(async () => {
+        // 若队列前面有刚完成的 place_card，已将真实 cardId 回填进 draftItemsRef.current，直接读取最新状态序列化
+        if (saveSeq !== draftSaveSeqRef.current) return;
+        const latestItems =
+          templateContextRef.current.selectedDraft?.id === targetDraft.id
+            ? draftItemsRef.current
+            : normalized;
+        try {
+          const res = await saveTemplateDraftItems({
+            templateId: targetDraft.id,
+            items: serializeTemplateItems(latestItems),
+          });
+          const stillOnDraft =
+            templateContextRef.current.selectedDraft?.id === targetDraft.id;
+          if (saveSeq !== draftSaveSeqRef.current || !stillOnDraft) {
+            setDrafts((prev) =>
+              prev.map((d) =>
+                d.id === res.id
+                  ? {
+                      ...d,
+                      cardCount: res.cardCount,
+                      emptySlots: res.emptySlots,
+                      updatedAt: res.updatedAt,
+                    }
+                  : d
+              )
+            );
+            return;
+          }
+          const persisted = withEmptyItems(res.items, {
+            cols: targetDraft.cols,
+            rows: targetDraft.rows,
+          });
+          draftItemsRef.current = persisted;
+          setDraftItems(persisted);
+          setTargetSlotId((prev) => {
+            if (prev && persisted.some((it) => it.i === prev && !it.card)) {
+              return prev;
+            }
+            return findNextEmptySlot(persisted)?.i ?? null;
+          });
+          setLastPlacedSlot((prev) => {
+            if (!prev || prev.templateId !== targetDraft.id) return prev;
+            const moved = persisted.find((it) => it.i === prev.itemId);
+            if (!moved || !moved.card) return null;
+            return {
+              ...prev,
+              x: moved.x,
+              y: moved.y,
+              slotNumber:
+                slotDisplayNumber(persisted, moved.i) ?? prev.slotNumber,
+            };
+          });
+          setDrafts((prev) =>
+            prev.map((d) =>
+              d.id === res.id
+                ? {
+                    ...d,
+                    cardCount: res.cardCount,
+                    emptySlots: res.emptySlots,
+                    updatedAt: res.updatedAt,
+                  }
+                : d
+            )
+          );
+        } catch (err) {
+          const stillOnDraft =
+            templateContextRef.current.selectedDraft?.id === targetDraft.id;
+          if (saveSeq !== draftSaveSeqRef.current || !stillOnDraft) return;
+          draftItemsRef.current = prevItems;
+          setDraftItems(prevItems);
+          if (err instanceof ApiRequestError && err.status === 401) {
+            setAuthData(null);
+            setDrafts([]);
+          }
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to save template changes'
+          );
+        } finally {
+          if (saveSeq === draftSaveSeqRef.current) {
+            setDraftSaving(false);
+          }
+        }
+      });
+    },
+    [selectedDraft, enqueueDraftMutation]
+  );
+
+  const handleProRequired = useCallback((feature: 'merge' | 'upload') => {
+    setActionError(
+      feature === 'merge'
+        ? 'Merging slots is a Pro feature. Upgrade on BinderPage to unlock.'
+        : 'Uploading custom images is a Pro feature. Upgrade on BinderPage to unlock.'
+    );
+  }, []);
+
+  const handleOpenCropForFile = useCallback(
+    async (item: TemplateGridItem, file: File) => {
+      if (!selectedDraft) return;
+      if (!authData?.isPro) {
+        handleProRequired('upload');
+        return;
+      }
+      const validationError = validateImageFile(file);
+      if (validationError) {
+        setActionError(validationError);
+        return;
+      }
+      setActionError(null);
+      try {
+        const originalDataUrl = await compressOriginalToDataUrl(file);
+        const baseName =
+          file.name.replace(/\.[^.]+$/, '').trim().slice(0, 60) ||
+          'Custom image';
+        setCropSession({
+          item,
+          imageSrc: originalDataUrl,
+          originalDataUrl,
+          originalKey: null,
+          name: baseName,
+          aspect: slotAspectRatio(
+            { cols: selectedDraft.cols, rows: selectedDraft.rows },
+            item.w,
+            item.h
+          ),
+        });
+      } catch (err) {
+        setActionError(
+          err instanceof Error ? err.message : 'Could not read image file'
+        );
+      }
+    },
+    [selectedDraft, authData?.isPro, handleProRequired]
+  );
+
+  const handleRequestUpload = useCallback(
+    (item: TemplateGridItem) => {
+      if (!authData?.isPro) {
+        handleProRequired('upload');
+        return;
+      }
+      uploadTargetItemRef.current = item;
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+        fileInputRef.current.click();
+      }
+    },
+    [authData?.isPro, handleProRequired]
+  );
+
+  const handleRequestCrop = useCallback(
+    (item: TemplateGridItem) => {
+      if (!selectedDraft || !item.card) return;
+      if (!authData?.isPro) {
+        handleProRequired('upload');
+        return;
+      }
+      const source = item.crop?.source
+        ? resolveOriginalImageUrl(item.crop.source)
+        : item.card.image;
+      const existingKey =
+        item.crop?.source?.startsWith('template-covers/originals/')
+          ? item.crop.source
+          : null;
+      setActionError(null);
+      setCropSession({
+        item,
+        imageSrc: source,
+        originalDataUrl: null,
+        originalKey: existingKey,
+        name: item.card.name || 'Custom image',
+        aspect: slotAspectRatio(
+          { cols: selectedDraft.cols, rows: selectedDraft.rows },
+          item.w,
+          item.h
+        ),
+        initialCrop: item.crop
+          ? { x: item.crop.x, y: item.crop.y, zoom: item.crop.zoom }
+          : undefined,
+      });
+    },
+    [selectedDraft, authData?.isPro, handleProRequired]
+  );
+
+  const handleCropConfirm = useCallback(
+    async (result: { dataUrl: string; crop: CropStateValue }) => {
+      if (!cropSession || !selectedDraft) return;
+      const targetItem = cropSession.item;
+      setUploadingItemId(targetItem.i);
+      setActionError(null);
+      try {
+        const croppedFile = await dataUrlToFile(
+          result.dataUrl,
+          'template-slot'
+        );
+        const originalFile = cropSession.originalDataUrl
+          ? await dataUrlToFile(cropSession.originalDataUrl, 'template-original')
+          : null;
+        const uploaded = await uploadTemplateSlotImage({
+          file: croppedFile,
+          originalFile,
+          originalKey: cropSession.originalKey,
+          name: cropSession.name,
+        });
+        const nextItems = draftItemsRef.current.map((it) =>
+          it.i === targetItem.i
+            ? {
+                ...it,
+                card: uploaded.card,
+                crop: uploaded.originalKey
+                  ? {
+                      source: uploaded.originalKey,
+                      x: result.crop.x,
+                      y: result.crop.y,
+                      zoom: result.crop.zoom,
+                    }
+                  : undefined,
+              }
+            : it
+        );
+        setCropSession(null);
+        await persistDraftItems(nextItems);
+      } catch (err) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to upload image'
+        );
+      } finally {
+        setUploadingItemId(null);
+      }
+    },
+    [cropSession, selectedDraft, persistDraftItems]
+  );
+
+  const handleScanEmptySlot = (item: TemplateGridItem) => {
+    if (!selectedDraft || submitting || draftSaving || uploadingItemId) return;
+    pendingScanSlotRef.current = item;
+    setTargetSlotId(item.i);
+    handleStartScan();
+  };
+
+  const handleRescanSlot = (item: TemplateGridItem) => {
+    if (!selectedDraft || submitting || draftSaving || uploadingItemId) return;
+    pendingScanSlotRef.current = item;
+    setTargetSlotId(item.i);
+    handleStartScan();
+  };
+
+  const handleScanNextTemplateSlot = () => {
+    if (!selectedDraft || submitting || draftSaving || uploadingItemId) return;
+    const currentItems = draftItemsRef.current;
+    const target =
+      (targetSlotId
+        ? currentItems.find((it) => it.i === targetSlotId && !it.card)
+        : null) ?? findNextEmptySlot(currentItems);
+    if (!target) {
+      setActionError(
+        'Template draft is full — hover a slot and click Rescan to replace it.'
+      );
+      return;
+    }
+    pendingScanSlotRef.current = target;
+    setTargetSlotId(target.i);
+    handleStartScan();
+  };
+
+  const handleSelectMatchIdx = (idx: number) => {
+    setSelectedMatchIdx(idx);
     setBinderResult(null);
     setTemplateResult(null);
-    try {
-      const res = await appendCardsToTemplateDraft({
-        templateId,
-        cards: [{ locale, externalId: activeMatch.externalId }],
-      });
-      setTemplateResult(res);
-      setDrafts((prev) =>
-        prev.map((d) =>
-          d.id === templateId
-            ? {
-                ...d,
-                cardCount: d.cardCount + (res.addedCount ?? 1),
-              }
-            : d
-        )
+    setActionError(null);
+
+    if (
+      isTemplateWorkbench &&
+      selectedDraft &&
+      lastPlacedSlot &&
+      lastPlacedSlot.templateId === selectedDraft.id &&
+      !submitting &&
+      !draftSaving
+    ) {
+      const nextMatch = matches[idx];
+      if (!nextMatch) return;
+      const targetSlot =
+        draftItemsRef.current.find((it) => it.i === lastPlacedSlot.itemId) ??
+        draftItemsRef.current.find(
+          (it) => it.x === lastPlacedSlot.x && it.y === lastPlacedSlot.y
+        );
+      if (!targetSlot) return;
+      void placeMatchIntoTemplateSlot(
+        selectedDraft,
+        targetSlot,
+        nextMatch,
+        locale,
+        {
+          isHotSwap: true,
+          prevSnapshot: {
+            prevCard: lastPlacedSlot.prevCard,
+            prevCrop: lastPlacedSlot.prevCrop,
+            prevCount: lastPlacedSlot.prevCount,
+          },
+        }
       );
-      void refreshAccountData(true);
-      if (options?.scanNext) {
-        handleStartScan();
-      }
-    } catch (err) {
-      if (err instanceof ApiRequestError && err.status === 401) {
-        setAuthData(null);
-        setDrafts([]);
-      }
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to add card'
-      );
-    } finally {
-      setSubmitting(false);
     }
   };
+
+  const handleUndoLastPlaced = async () => {
+    if (
+      !selectedDraft ||
+      !lastPlacedSlot ||
+      lastPlacedSlot.templateId !== selectedDraft.id ||
+      submitting ||
+      draftSaving
+    ) {
+      return;
+    }
+    const target = lastPlacedSlot;
+    const nextItems = draftItemsRef.current.map((item) => {
+      const matched =
+        item.i === target.itemId ||
+        (item.x === target.x && item.y === target.y);
+      if (!matched) return item;
+      if (target.prevCard) {
+        return {
+          ...item,
+          card: target.prevCard,
+          crop: target.prevCrop,
+          count: target.prevCount,
+        };
+      }
+      const { card: _c, crop: _cr, count: _cnt, ...rest } = item;
+      return rest;
+    });
+
+    setLastPlacedSlot(null);
+    setMatches([]);
+    setSelectedMatchIdx(0);
+    setTargetSlotId(target.itemId);
+    await persistDraftItems(nextItems);
+  };
+
+  const handleDismissLastPlaced = () => {
+    setLastPlacedSlot(null);
+    setMatches([]);
+    setSelectedMatchIdx(0);
+    setActionError(null);
+  };
+
+  const handleClearSlot = useCallback(
+    (item: TemplateGridItem) => {
+      if (!item.card) return;
+      if (lastPlacedSlotRef.current?.itemId === item.i) {
+        setLastPlacedSlot(null);
+        setMatches([]);
+        setSelectedMatchIdx(0);
+      }
+      void persistDraftItems(clearItemCard(draftItemsRef.current, item.i));
+    },
+    [persistDraftItems]
+  );
 
   const handleSelectBinder = (binderId: string) => {
     setSelectedBinderId(binderId);
@@ -808,6 +1488,7 @@ export default function App() {
   const handleSelectTemplate = (templateId: string) => {
     setSelectedTemplateId(templateId);
     setTemplateResult(null);
+    setLastPlacedSlot(null);
     setActionError(null);
   };
 
@@ -816,6 +1497,7 @@ export default function App() {
     setActionError(null);
     setBinderResult(null);
     setTemplateResult(null);
+    setLastPlacedSlot(null);
     try {
       const sourceUrl = await getActiveTabSourceUrl();
       const res = await createTemplateDraftWithCards({
@@ -842,27 +1524,19 @@ export default function App() {
   };
 
   const handleAddButtonClick = () => {
-    if (targetMode === 'binder') {
-      if (selectedBinder) void addCardToBinder(selectedBinder);
-    } else if (selectedDraft) {
-      void addCardToTemplate(selectedDraft.id);
-    }
+    if (selectedBinder) void addCardToBinder(selectedBinder);
   };
 
   const handleAddAndScanNext = () => {
-    if (targetMode === 'binder') {
-      if (selectedBinder) {
-        void addCardToBinder(selectedBinder, { scanNext: true });
-      }
-    } else if (selectedDraft) {
-      void addCardToTemplate(selectedDraft.id, { scanNext: true });
+    if (selectedBinder) {
+      void addCardToBinder(selectedBinder, { scanNext: true });
     }
   };
 
-  // 侧边栏内快捷键：扫描中按 ESC 直接退出框选；Alt+Shift+P 随时触发识卡；识别完成后按 Enter 直接 Add & Scan Next
+  // 侧边栏内快捷键：扫描中按 ESC 直接退出框选；Alt+Shift+A 随时触发识卡；Enter 触发下一步扫描/添加
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (signOutOpen) return;
+      if (signOutOpen || cropSession) return;
 
       if (event.key === 'Escape' || event.code === 'Escape') {
         const target = event.target as HTMLElement | null;
@@ -875,6 +1549,14 @@ export default function App() {
           event.preventDefault();
           event.stopPropagation();
           setScanning(false);
+          pendingScanSlotRef.current = null;
+          if (isTemplateWorkbench) {
+            setTargetSlotId(
+              findNextEmptySlot(draftItemsRef.current)?.i ?? null
+            );
+          } else {
+            setTargetSlotId(null);
+          }
           chrome.runtime.sendMessage({
             type: 'CANCEL_SCAN',
           } satisfies ExtensionMessage);
@@ -889,9 +1571,13 @@ export default function App() {
         return;
       }
 
-      if (event.altKey && event.shiftKey && event.code === 'KeyP') {
+      if (event.altKey && event.shiftKey && event.code === 'KeyA') {
         event.preventDefault();
-        handleStartScan();
+        if (isTemplateWorkbench && selectedDraft) {
+          handleScanNextTemplateSlot();
+        } else {
+          handleStartScan();
+        }
         return;
       }
 
@@ -920,12 +1606,23 @@ export default function App() {
         return;
       }
 
+      if (isTemplateWorkbench) {
+        if (
+          submitting ||
+          draftSaving ||
+          scanning ||
+          matching ||
+          !selectedDraft
+        ) {
+          return;
+        }
+        event.preventDefault();
+        handleScanNextTemplateSlot();
+        return;
+      }
+
       if (submitting || scanning || !activeMatch) return;
-      const canAdd =
-        targetMode === 'binder'
-          ? Boolean(selectedBinder && !selectedBinder.locked)
-          : Boolean(selectedDraft);
-      if (!canAdd) return;
+      if (!selectedBinder || selectedBinder.locked) return;
 
       event.preventDefault();
       handleAddAndScanNext();
@@ -941,401 +1638,263 @@ export default function App() {
     restrictToFree3x3 = false
   ) => (
     <div className="space-y-1.5">
-      <p className="px-0.5 text-[11px] font-medium text-muted-foreground">
-        Grid size
-      </p>
-      <div className="grid grid-cols-4 gap-1">
-        {TEMPLATE_GRID_OPTIONS.map((opt) => {
-          const active =
-            opt.cols === current.cols && opt.rows === current.rows;
-          const locked =
-            restrictToFree3x3 && (opt.cols !== 3 || opt.rows !== 3);
-          return (
-            <button
-              key={opt.label}
-              type="button"
-              disabled={locked}
-              title={locked ? 'Pro plan only' : opt.label}
-              onClick={() => onChange(opt)}
-              className={cn(
-                'cursor-pointer rounded-md border py-1 font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40',
-                active
-                  ? 'border-primary bg-primary text-primary-foreground'
-                  : 'border-border bg-background text-foreground hover:bg-muted'
-              )}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
+      <div className="flex items-center justify-between px-0.5">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          Grid size
+        </span>
+        <span className="font-mono text-[11px] font-medium text-foreground">
+          {current.cols}×{current.rows}
+          {restrictToFree3x3 ? ' (Free)' : ''}
+        </span>
       </div>
+      <GridSizePicker
+        value={{ cols: current.cols, rows: current.rows }}
+        disabled={restrictToFree3x3}
+        lockedOnlyStandard={restrictToFree3x3}
+        gridClassName="mx-auto w-full max-w-[192px]"
+        onChange={({ cols, rows }) =>
+          onChange({ cols, rows, label: `${cols}×${rows}` })
+        }
+      />
     </div>
   );
+
+  const activePlaced =
+    isTemplateWorkbench &&
+    selectedDraft &&
+    lastPlacedSlot &&
+    lastPlacedSlot.templateId === selectedDraft.id
+      ? lastPlacedSlot
+      : null;
+
+  const scanningSlotNumber =
+    isTemplateWorkbench && targetSlotId
+      ? slotDisplayNumber(draftItems, targetSlotId)
+      : null;
+
+  /** 统一的识卡结果卡片：未登录、Binder 模式、Template 模式保持一致结构，Template 模式附带已落位槽位状态与 Undo。 */
+  const renderMatchResultSection = () => {
+    if (matching) {
+      return (
+        <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-border bg-card py-10 text-xs text-muted-foreground">
+          <IconLoader2 className="size-5 animate-spin text-primary" />
+          <span>Matching against {CARD_LOCALE_META[locale].label} index…</span>
+        </div>
+      );
+    }
+
+    if (!activeMatch) return null;
+
+    return (
+      <section className="space-y-3">
+        {/* 语言分段切换 + 匹配耗时 */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="inline-flex items-center rounded-lg bg-muted/80 p-0.5">
+            {CARD_LOCALES.map((loc) => {
+              const meta = CARD_LOCALE_META[loc];
+              const active = loc === locale;
+              return (
+                <button
+                  key={loc}
+                  type="button"
+                  onClick={() => handleLocaleSwitch(loc)}
+                  className={cn(
+                    'cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-all',
+                    active
+                      ? 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {meta.short}
+                </button>
+              );
+            })}
+          </div>
+          {elapsedMs !== null && indexCount !== null && (
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {elapsedMs} ms
+            </span>
+          )}
+        </div>
+
+        {/* 主匹配卡面与信息 */}
+        <div className="overflow-hidden rounded-2xl border border-border bg-card">
+          {activePlaced && (
+            <div className="flex items-center justify-between gap-2 border-b border-success/20 bg-success/10 px-3 py-1.5 text-[11px] text-success">
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                {submitting ? (
+                  <IconLoader2 className="size-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <IconCheck className="size-3.5 shrink-0" />
+                )}
+                <span className="truncate">
+                  {submitting
+                    ? `Updating slot #${activePlaced.slotNumber}…`
+                    : `Placed in slot #${activePlaced.slotNumber}`}
+                </span>
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={submitting || draftSaving}
+                  onClick={() => void handleUndoLastPlaced()}
+                  className="cursor-pointer rounded px-1.5 py-0.5 font-medium text-success transition-colors hover:bg-success/15 disabled:opacity-50"
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  title="Dismiss"
+                  onClick={handleDismissLastPlaced}
+                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-success/80 transition-colors hover:bg-success/15 hover:text-success"
+                >
+                  <IconX className="size-3" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex gap-3.5 p-3">
+            <div className="flex w-[104px] shrink-0 items-center justify-center rounded-xl bg-muted/50 p-1.5">
+              <img
+                src={cardImageUrl(activeMatch.externalId, locale)}
+                alt={activeMatch.meta.name}
+                className="aspect-[63/88] w-full rounded-md object-contain shadow-xs"
+              />
+            </div>
+
+            <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 py-0.5">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium',
+                      confidenceMeta(activeMatch.score).className
+                    )}
+                  >
+                    <span>{confidenceMeta(activeMatch.score).label}</span>
+                    <span className="font-mono opacity-80">
+                      {(activeMatch.score * 100).toFixed(0)}%
+                    </span>
+                  </span>
+                </div>
+
+                <h2 className="line-clamp-2 text-[15px] leading-snug font-semibold tracking-tight text-foreground">
+                  {activeMatch.meta.name}
+                </h2>
+
+                <p className="truncate text-xs text-muted-foreground">
+                  {activeMatch.meta.setName}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
+                    #{activeMatch.meta.number}
+                  </span>
+                  {activeMatch.meta.rarity && (
+                    <span className="max-w-[120px] truncate rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                      {activeMatch.meta.rarity}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyId()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  {copiedId ? (
+                    <IconCheck className="size-3 text-success" />
+                  ) : (
+                    <IconCopy className="size-3" />
+                  )}
+                  <span>
+                    {copiedId ? 'Copied ID' : activeMatch.externalId}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 其他候选卡 */}
+          {matches.length > 1 && (
+            <div className="border-t border-border bg-muted/20 px-3 py-2.5">
+              <p className="mb-2 text-[11px] font-medium text-muted-foreground">
+                {activePlaced
+                  ? `Other matches · click to swap slot #${activePlaced.slotNumber}`
+                  : 'Other matches'}
+              </p>
+              <div className="grid grid-cols-5 gap-1.5">
+                {matches.slice(0, 5).map((m, idx) => (
+                  <button
+                    key={m.externalId}
+                    type="button"
+                    onClick={() => handleSelectMatchIdx(idx)}
+                    title={`${m.meta.name} (${(m.score * 100).toFixed(1)}%)`}
+                    className={cn(
+                      'cursor-pointer overflow-hidden rounded-md border bg-background transition-all',
+                      idx === selectedMatchIdx
+                        ? 'border-primary ring-2 ring-primary/30'
+                        : 'border-border opacity-70 hover:opacity-100'
+                    )}
+                  >
+                    <img
+                      src={cardImageUrl(m.externalId, locale)}
+                      alt={m.meta.name}
+                      className="aspect-[63/88] w-full object-contain"
+                    />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  };
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <main className="flex flex-1 flex-col gap-5 p-4">
-        {/* 识卡区域：未识别时展示紧凑引导卡片，已识别后自动收起为顶部快捷条 */}
-        {!activeMatch && !matching ? (
-          <section className="space-y-2.5">
-            <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-muted/30 px-4 py-6 text-center">
-              <div className="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                <IconFocus2 className="size-5" />
-              </div>
-
-              <div className="space-y-1">
-                <h1 className="text-sm font-semibold tracking-tight text-foreground">
-                  Scan any Pokémon card
-                </h1>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Click a card image or drag to crop anywhere on this page.
-                </p>
-              </div>
-
-              <Button
-                type="button"
-                size="lg"
-                onClick={handleStartScan}
-                className="mt-1 w-full"
-              >
-                {scanning ? (
-                  <>
-                    <IconLoader2 className="size-4 animate-spin" />
-                    <span>Click a card or drag on page…</span>
-                  </>
-                ) : (
-                  <>
-                    <IconFocus2 className="size-4" />
-                    <span>Scan Card on Page</span>
-                  </>
+        {isTemplateWorkbench ? (
+          /* 已登录 Template 工作台：顶部选模板 → 核心 Grid 固定不跳动 → 底部标准识卡结果卡片（扫描后出现） */
+          <>
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Save to
+                </span>
+                {selectedDraft && (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {selectedDraft.cols}×{selectedDraft.rows} ·{' '}
+                    {selectedDraft.cardCount} cards
+                  </span>
                 )}
-              </Button>
-
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span>Shortcut</span>
-                <ShortcutKeycaps
-                  shortcut={scanShortcut}
-                  isMac={isMac}
-                  kbdClassName="bg-background text-foreground"
-                />
-              </div>
-            </div>
-
-            {scanError && (
-              <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                {scanError}
-              </div>
-            )}
-          </section>
-        ) : (
-          <section className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                size="default"
-                onClick={handleStartScan}
-                className="flex-1"
-              >
-                {scanning ? (
-                  <>
-                    <IconLoader2 className="size-4 animate-spin" />
-                    <span>Click a card or drag on page…</span>
-                  </>
-                ) : (
-                  <>
-                    <IconFocus2 className="size-4" />
-                    <span>Scan Another Card</span>
-                  </>
-                )}
-              </Button>
-              <ShortcutKeycaps
-                shortcut={scanShortcut}
-                isMac={isMac}
-                title="Keyboard shortcut"
-                className="shrink-0"
-              />
-            </div>
-
-            {scanError && (
-              <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                {scanError}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* 识别结果区 */}
-        {matching ? (
-          <div className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-border bg-card py-12 text-xs text-muted-foreground">
-            <IconLoader2 className="size-5 animate-spin text-primary" />
-            <span>
-              Matching against {CARD_LOCALE_META[locale].label} index…
-            </span>
-          </div>
-        ) : activeMatch ? (
-          <section className="space-y-3">
-            {/* 语言分段切换 + 匹配耗时 */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="inline-flex items-center rounded-lg bg-muted/80 p-0.5">
-                {CARD_LOCALES.map((loc) => {
-                  const meta = CARD_LOCALE_META[loc];
-                  const active = loc === locale;
-                  return (
-                    <button
-                      key={loc}
-                      type="button"
-                      onClick={() => handleLocaleSwitch(loc)}
-                      className={cn(
-                        'cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-all',
-                        active
-                          ? 'bg-background text-foreground shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
-                    >
-                      {meta.short}
-                    </button>
-                  );
-                })}
-              </div>
-              {elapsedMs !== null && indexCount !== null && (
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {elapsedMs} ms
-                </span>
-              )}
-            </div>
-
-            {/* 主匹配卡面与信息 */}
-            <div className="overflow-hidden rounded-2xl border border-border bg-card">
-              <div className="flex gap-3.5 p-3">
-                <div className="flex w-[104px] shrink-0 items-center justify-center rounded-xl bg-muted/50 p-1.5">
-                  <img
-                    src={cardImageUrl(activeMatch.externalId, locale)}
-                    alt={activeMatch.meta.name}
-                    className="aspect-[63/88] w-full rounded-md object-contain shadow-xs"
-                  />
-                </div>
-
-                <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 py-0.5">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={cn(
-                          'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium',
-                          confidenceMeta(activeMatch.score).className
-                        )}
-                      >
-                        <span>{confidenceMeta(activeMatch.score).label}</span>
-                        <span className="font-mono opacity-80">
-                          {(activeMatch.score * 100).toFixed(0)}%
-                        </span>
-                      </span>
-                    </div>
-
-                    <h2 className="line-clamp-2 text-[15px] leading-snug font-semibold tracking-tight text-foreground">
-                      {activeMatch.meta.name}
-                    </h2>
-
-                    <p className="truncate text-xs text-muted-foreground">
-                      {activeMatch.meta.setName}
-                    </p>
-
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
-                        #{activeMatch.meta.number}
-                      </span>
-                      {activeMatch.meta.rarity && (
-                        <span className="max-w-[120px] truncate rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                          {activeMatch.meta.rarity}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyId()}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    >
-                      {copiedId ? (
-                        <IconCheck className="size-3 text-success" />
-                      ) : (
-                        <IconCopy className="size-3" />
-                      )}
-                      <span>
-                        {copiedId ? 'Copied ID' : activeMatch.externalId}
-                      </span>
-                    </button>
-                  </div>
-                </div>
               </div>
 
-              {/* 其他候选卡 */}
-              {matches.length > 1 && (
-                <div className="border-t border-border bg-muted/20 px-3 py-2.5">
-                  <p className="mb-2 text-[11px] font-medium text-muted-foreground">
-                    Other matches
-                  </p>
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {matches.slice(0, 5).map((m, idx) => (
-                      <button
-                        key={m.externalId}
-                        type="button"
-                        onClick={() => {
-                          setSelectedMatchIdx(idx);
-                          setBinderResult(null);
-                          setTemplateResult(null);
-                          setActionError(null);
-                        }}
-                        title={`${m.meta.name} (${(m.score * 100).toFixed(1)}%)`}
-                        className={cn(
-                          'cursor-pointer overflow-hidden rounded-md border bg-background transition-all',
-                          idx === selectedMatchIdx
-                            ? 'border-primary ring-2 ring-primary/30'
-                            : 'border-border opacity-70 hover:opacity-100'
-                        )}
-                      >
-                        <img
-                          src={cardImageUrl(m.externalId, locale)}
-                          alt={m.meta.name}
-                          className="aspect-[63/88] w-full object-contain"
-                        />
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-        ) : null}
-
-        {/* 保存目标区：无外层 Card 包裹，清晰分隔 */}
-        <section className="space-y-3 border-t border-border/70 pt-4">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">
-              Save to
-            </span>
-            {authData &&
-              (targetMode === 'binder' && selectedBinder ? (
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {selectedBinder.layout.cols}×{selectedBinder.layout.rows} ·{' '}
-                  {selectedBinder.cardCount} cards
-                </span>
-              ) : targetMode === 'template' && selectedDraft ? (
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {selectedDraft.cols}×{selectedDraft.rows} ·{' '}
-                  {selectedDraft.cardCount} cards
-                </span>
-              ) : null)}
-          </div>
-
-          <Tabs
-            value={targetMode}
-            onValueChange={(value) => {
-              if (value === 'binder' || value === 'template') {
-                setTargetMode(value);
-                setActionError(null);
-              }
-            }}
-          >
-            <TabsList className="w-full">
-              <TabsTrigger value="binder">
-                <IconBook2 className="size-3.5" />
-                <span>Binder</span>
-              </TabsTrigger>
-              <TabsTrigger value="template">
-                <IconLayoutGrid className="size-3.5" />
-                <span>Template</span>
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-
-          {authLoading && !authData ? (
-            <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/40 px-3 py-6 text-xs text-muted-foreground">
-              <IconLoader2 className="size-4 animate-spin" />
-              <span>Signing in…</span>
-            </div>
-          ) : !authData ? (
-            <div className="flex flex-col items-center gap-2.5 rounded-xl bg-muted/40 px-3 py-4 text-center">
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                Sign in to save identified cards to your Binder or Template
-                drafts.
-              </p>
-              {authError && (
-                <p className="text-xs text-destructive">{authError}</p>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                title={loggingIn ? 'Click to focus sign-in window' : undefined}
-                onClick={handleOpenLogin}
-              >
-                {loggingIn && <IconLoader2 className="size-3.5 animate-spin" />}
-                <span>
-                  {loggingIn ? 'Waiting for sign-in…' : 'Sign in to BinderPage'}
-                </span>
-              </Button>
-            </div>
-          ) : targetMode === 'binder' ? (
-            <div className="space-y-2.5">
-              <SearchableSelect
-                options={binderOptions}
-                value={selectedBinderId}
-                placeholder="Select or create binder"
-                searchPlaceholder="Search binders…"
-                emptyHint="No binders yet — type a name to create"
-                createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
-                renderCreateExtra={() =>
-                  renderGridPicker(
-                    newBinderGrid,
-                    setNewBinderGrid,
-                    !authData.isPro
-                  )
-                }
-                busy={submitting}
-                onSelect={handleSelectBinder}
-                onCreate={handleCreateBinder}
-              />
-
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  className="flex-1"
-                  onClick={handleAddAndScanNext}
-                  disabled={
-                    submitting ||
-                    !activeMatch ||
-                    !selectedBinder ||
-                    selectedBinder.locked
+              <Tabs
+                value={targetMode}
+                onValueChange={(value) => {
+                  if (value === 'binder' || value === 'template') {
+                    setTargetMode(value);
+                    setActionError(null);
                   }
-                >
-                  {submitting ? (
-                    <IconLoader2 className="size-4 animate-spin" />
-                  ) : (
-                    <IconFocus2 className="size-4" />
-                  )}
-                  <span>Add &amp; Scan Next</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="shrink-0"
-                  title="Add to Binder only"
-                  onClick={handleAddButtonClick}
-                  disabled={
-                    submitting ||
-                    !activeMatch ||
-                    !selectedBinder ||
-                    selectedBinder.locked
-                  }
-                >
-                  <IconBook2 className="size-4" />
-                  <span>Add</span>
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
+                }}
+              >
+                <TabsList className="w-full">
+                  <TabsTrigger value="binder">
+                    <IconBook2 className="size-3.5" />
+                    <span>Binder</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="template">
+                    <IconLayoutGrid className="size-3.5" />
+                    <span>Template</span>
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
               <SearchableSelect
                 options={templateOptions}
                 value={selectedTemplateId}
@@ -1350,88 +1909,348 @@ export default function App() {
                 onSelect={handleSelectTemplate}
                 onCreate={handleCreateTemplate}
               />
+            </section>
 
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  className="flex-1"
-                  onClick={handleAddAndScanNext}
-                  disabled={submitting || !activeMatch || !selectedDraft}
-                >
-                  {submitting ? (
-                    <IconLoader2 className="size-4 animate-spin" />
-                  ) : (
-                    <IconFocus2 className="size-4" />
-                  )}
-                  <span>Add &amp; Scan Next</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="shrink-0"
-                  title="Add to Template only"
-                  onClick={handleAddButtonClick}
-                  disabled={submitting || !activeMatch || !selectedDraft}
-                >
-                  <IconLayoutGrid className="size-4" />
-                  <span>Add</span>
-                </Button>
+            {/* 核心 Grid 编辑器（固定在上方，避免扫描结果出现/收起时引起上下跳动） */}
+            <section className="space-y-3">
+              {selectedDraft ? (
+                <TemplateGridEditor
+                  layout={{
+                    cols: selectedDraft.cols,
+                    rows: selectedDraft.rows,
+                  }}
+                  items={draftItems}
+                  loading={draftLoading}
+                  saving={draftSaving}
+                  disabled={submitting}
+                  scanning={scanning}
+                  uploadingItemId={uploadingItemId}
+                  editUrl={selectedDraft.editUrl}
+                  isPro={authData!.isPro}
+                  targetSlotId={targetSlotId}
+                  lastPlacedItemId={activePlaced?.itemId ?? null}
+                  scanShortcut={scanShortcut}
+                  isMac={isMac}
+                  onItemsChange={(nextItems) =>
+                    void persistDraftItems(nextItems)
+                  }
+                  onScanEmptySlot={handleScanEmptySlot}
+                  onRescanSlot={handleRescanSlot}
+                  onScanNext={handleScanNextTemplateSlot}
+                  onRequestUpload={handleRequestUpload}
+                  onDropImageFile={(item, file) =>
+                    void handleOpenCropForFile(item, file)
+                  }
+                  onRequestCrop={handleRequestCrop}
+                  onClearSlot={handleClearSlot}
+                  onProRequired={handleProRequired}
+                />
+              ) : (
+                <div className="rounded-xl border border-dashed border-border bg-muted/30 px-4 py-8 text-center text-xs text-muted-foreground">
+                  Select or create a template draft above to start filling its
+                  grid.
+                </div>
+              )}
+
+              {actionError && (
+                <p className="text-xs text-destructive">{actionError}</p>
+              )}
+
+              {templateResult && (
+                <div className="flex items-center justify-between rounded-xl bg-success/10 px-3 py-2 text-xs text-success">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <IconCheck className="size-3.5 shrink-0" />
+                    <span>
+                      {templateResult.created
+                        ? 'Created draft'
+                        : 'Updated template draft'}
+                    </span>
+                  </span>
+                  <a
+                    href={templateResult.editUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium underline underline-offset-4"
+                  >
+                    <span>Open</span>
+                    <IconExternalLink className="size-3.5" />
+                  </a>
+                </div>
+              )}
+            </section>
+
+            {/* 扫描中提示 / 扫描报错 / 标准识卡结果卡片（位于 Grid 下方，不挤压 Grid 位置） */}
+            {scanning && !matching && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-primary">
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <IconLoader2 className="size-3.5 animate-spin" />
+                  <span>
+                    {scanningSlotNumber
+                      ? `Click a card or drag on page for slot #${scanningSlotNumber}…`
+                      : 'Click a card or drag on page…'}
+                  </span>
+                </span>
+                <span className="font-mono text-[10px] opacity-75">Esc</span>
               </div>
-            </div>
-          )}
+            )}
 
-          {actionError && (
-            <p className="text-xs text-destructive">{actionError}</p>
-          )}
+            {scanError && (
+              <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                {scanError}
+              </div>
+            )}
 
-          {binderResult && (
-            <div className="flex items-center justify-between rounded-xl bg-success/10 px-3 py-2 text-xs text-success">
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <IconCheck className="size-3.5 shrink-0" />
-                <span>
-                  {binderResult.created
-                    ? binderResult.addedCount > 0
-                      ? 'Created binder & added card'
-                      : 'Created binder'
-                    : 'Added to binder'}
+            {renderMatchResultSection()}
+          </>
+        ) : (
+          /* 未登录态 & 已登录 Binder 模式：保持原有扫描优先流程 */
+          <>
+            {!activeMatch && !matching ? (
+              <section className="space-y-2.5">
+                <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-muted/30 px-4 py-6 text-center">
+                  <div className="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                    <IconFocus2 className="size-5" />
+                  </div>
+
+                  <div className="space-y-1">
+                    <h1 className="text-sm font-semibold tracking-tight text-foreground">
+                      Scan any Pokémon card
+                    </h1>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      Click a card image or drag to crop anywhere on this page.
+                    </p>
+                  </div>
+
+                  <Button
+                    type="button"
+                    size="lg"
+                    onClick={handleStartScan}
+                    className="mt-1 w-full"
+                  >
+                    {scanning ? (
+                      <>
+                        <IconLoader2 className="size-4 animate-spin" />
+                        <span>Click a card or drag on page…</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconFocus2 className="size-4" />
+                        <span>Scan Card on Page</span>
+                      </>
+                    )}
+                  </Button>
+
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <span>Shortcut</span>
+                    <ShortcutKeycaps
+                      shortcut={scanShortcut}
+                      isMac={isMac}
+                      kbdClassName="bg-background text-foreground"
+                    />
+                  </div>
+                </div>
+
+                {scanError && (
+                  <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    {scanError}
+                  </div>
+                )}
+              </section>
+            ) : (
+              <section className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="default"
+                    onClick={handleStartScan}
+                    className="flex-1"
+                  >
+                    {scanning ? (
+                      <>
+                        <IconLoader2 className="size-4 animate-spin" />
+                        <span>Click a card or drag on page…</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconFocus2 className="size-4" />
+                        <span>Scan Another Card</span>
+                      </>
+                    )}
+                  </Button>
+                  <ShortcutKeycaps
+                    shortcut={scanShortcut}
+                    isMac={isMac}
+                    title="Keyboard shortcut"
+                    className="shrink-0"
+                  />
+                </div>
+
+                {scanError && (
+                  <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    {scanError}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {renderMatchResultSection()}
+
+            <section className="space-y-3 border-t border-border/70 pt-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Save to
                 </span>
-              </span>
-              <a
-                href={binderResult.url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-medium underline underline-offset-4"
-              >
-                <span>Open</span>
-                <IconExternalLink className="size-3.5" />
-              </a>
-            </div>
-          )}
+                {authData && selectedBinder && (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {selectedBinder.layout.cols}×{selectedBinder.layout.rows} ·{' '}
+                    {selectedBinder.cardCount} cards
+                  </span>
+                )}
+              </div>
 
-          {templateResult && (
-            <div className="flex items-center justify-between rounded-xl bg-success/10 px-3 py-2 text-xs text-success">
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <IconCheck className="size-3.5 shrink-0" />
-                <span>
-                  {templateResult.created
-                    ? (templateResult.addedCount ?? 0) > 0
-                      ? 'Created draft & added card'
-                      : 'Created draft'
-                    : 'Added to template draft'}
-                </span>
-              </span>
-              <a
-                href={templateResult.editUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-medium underline underline-offset-4"
+              <Tabs
+                value={targetMode}
+                onValueChange={(value) => {
+                  if (value === 'binder' || value === 'template') {
+                    setTargetMode(value);
+                    setActionError(null);
+                  }
+                }}
               >
-                <span>Open</span>
-                <IconExternalLink className="size-3.5" />
-              </a>
-            </div>
-          )}
-        </section>
+                <TabsList className="w-full">
+                  <TabsTrigger value="binder">
+                    <IconBook2 className="size-3.5" />
+                    <span>Binder</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="template">
+                    <IconLayoutGrid className="size-3.5" />
+                    <span>Template</span>
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              {authLoading && !authData ? (
+                <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/40 px-3 py-6 text-xs text-muted-foreground">
+                  <IconLoader2 className="size-4 animate-spin" />
+                  <span>Signing in…</span>
+                </div>
+              ) : !authData ? (
+                <div className="flex flex-col items-center gap-2.5 rounded-xl bg-muted/40 px-3 py-4 text-center">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Sign in to save identified cards to your Binder or Template
+                    drafts.
+                  </p>
+                  {authError && (
+                    <p className="text-xs text-destructive">{authError}</p>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    title={
+                      loggingIn ? 'Click to focus sign-in window' : undefined
+                    }
+                    onClick={handleOpenLogin}
+                  >
+                    {loggingIn && (
+                      <IconLoader2 className="size-3.5 animate-spin" />
+                    )}
+                    <span>
+                      {loggingIn
+                        ? 'Waiting for sign-in…'
+                        : 'Sign in to BinderPage'}
+                    </span>
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <SearchableSelect
+                    options={binderOptions}
+                    value={selectedBinderId}
+                    placeholder="Select or create binder"
+                    searchPlaceholder="Search binders…"
+                    emptyHint="No binders yet — type a name to create"
+                    createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
+                    renderCreateExtra={() =>
+                      renderGridPicker(
+                        newBinderGrid,
+                        setNewBinderGrid,
+                        !authData.isPro
+                      )
+                    }
+                    busy={submitting}
+                    onSelect={handleSelectBinder}
+                    onCreate={handleCreateBinder}
+                  />
+
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      className="flex-1"
+                      onClick={handleAddAndScanNext}
+                      disabled={
+                        submitting ||
+                        !activeMatch ||
+                        !selectedBinder ||
+                        selectedBinder.locked
+                      }
+                    >
+                      {submitting ? (
+                        <IconLoader2 className="size-4 animate-spin" />
+                      ) : (
+                        <IconFocus2 className="size-4" />
+                      )}
+                      <span>Add &amp; Scan Next</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="shrink-0"
+                      title="Add to Binder only"
+                      onClick={handleAddButtonClick}
+                      disabled={
+                        submitting ||
+                        !activeMatch ||
+                        !selectedBinder ||
+                        selectedBinder.locked
+                      }
+                    >
+                      <IconBook2 className="size-4" />
+                      <span>Add</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {actionError && (
+                <p className="text-xs text-destructive">{actionError}</p>
+              )}
+
+              {binderResult && (
+                <div className="flex items-center justify-between rounded-xl bg-success/10 px-3 py-2 text-xs text-success">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <IconCheck className="size-3.5 shrink-0" />
+                    <span>
+                      {binderResult.created
+                        ? binderResult.addedCount > 0
+                          ? 'Created binder & added card'
+                          : 'Created binder'
+                        : 'Added to binder'}
+                    </span>
+                  </span>
+                  <a
+                    href={binderResult.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium underline underline-offset-4"
+                  >
+                    <span>Open</span>
+                    <IconExternalLink className="size-3.5" />
+                  </a>
+                </div>
+              )}
+            </section>
+          </>
+        )}
       </main>
 
       {/* Footer — 固定底部单行栏：未登录显示品牌主站入口+Sign in，已登录显示头像昵称+主站入口+Sign out */}
@@ -1571,6 +2390,33 @@ export default function App() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* 隐藏文件选择器：供模板网格卡槽上传自定义图片 */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          const target = uploadTargetItemRef.current;
+          uploadTargetItemRef.current = null;
+          if (file && target) {
+            void handleOpenCropForFile(target, file);
+          }
+        }}
+      />
+
+      {/* 模板自定义图片裁剪弹窗 */}
+      <ImageCropDialog
+        open={Boolean(cropSession)}
+        imageSrc={cropSession?.imageSrc ?? null}
+        aspect={cropSession?.aspect ?? 8 / 11}
+        initialCrop={cropSession?.initialCrop}
+        busy={Boolean(uploadingItemId)}
+        onCancel={() => setCropSession(null)}
+        onConfirm={handleCropConfirm}
+      />
     </div>
   );
 }

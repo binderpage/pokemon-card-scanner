@@ -4,6 +4,21 @@ All notable changes to **Pokemon Card Scanner** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-20
+
+### Added
+- **In-panel Template Grid Editor**: View and edit your selected Template draft directly inside the Side Panel with true `8:11` slot proportions.
+- **Direct Slot Scanning & 0 ms Optimistic Placement**: Click any empty slot to scan directly into it, or press `Alt+Shift+A` / `Enter` to auto-fill the next empty slot immediately with a serialized background sync queue, one-click alternate match hot-swap, and **Undo**.
+- **Drag-to-Swap & Pro Slot Merging**: Drag slots to swap positions (preserving merged block geometry), drag the corner handle to merge/unmerge blocks (Pro), and rescan/replace or clear any slot on hover.
+- **Custom Slot Image Upload, Drag-and-Drop, Hover Paste & Lossless Re-crop (Pro)**: Upload PNG/JPEG/WebP images via slot button, drag-and-drop onto any slot, or hover + paste (`Cmd/Ctrl+V`), with an interactive pan/zoom/reset crop dialog locked to the slot's exact aspect ratio.
+- **Interactive 6×6 Grid Size Picker**: Visual matrix grid selector (`2×2` up to `6×6`) matching BinderPage when creating new Binders or Templates.
+
+### Changed
+- Changed the default scan keyboard shortcut from `Alt+Shift+P` to `Alt+Shift+A` (`⌥⇧A` on macOS).
+- Removed the redundant icon before the Template `Scan` button and replaced raw Unicode shortcut characters with aligned OS-aware SVG modifier icons + `font-mono` key labels (`ShortcutKeycaps`).
+- Optimized `place_card` sync to avoid redundant full-grid re-hydration and added per-slot rollback on write failure.
+- Updated `README.md` and Chrome Web Store screenshots to reflect the latest Template Grid Editor and `Alt+Shift+A` shortcut.
+
 ## [0.1.2] - 2026-12-15
 
 ### Added
