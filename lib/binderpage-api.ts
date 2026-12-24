@@ -54,6 +54,17 @@ export interface TemplateDraftsResponse {
   items: RemoteTemplateDraft[];
 }
 
+export type TemplateSimilarityKind = 'exact' | 'similar' | 'source';
+
+export interface TemplateSimilarityMatch {
+  id: string;
+  title: string;
+  kind: TemplateSimilarityKind;
+  similarity: number;
+  matchedCards: number;
+  matchedPositions: number;
+}
+
 export interface TemplateDraftDetail {
   id: string;
   title: string;
@@ -66,6 +77,7 @@ export interface TemplateDraftDetail {
   editUrl: string;
   updatedAt: string;
   items: TemplateGridItem[];
+  similarityMatch?: TemplateSimilarityMatch | null;
 }
 
 export interface SaveTemplateItemsResult {
@@ -76,6 +88,7 @@ export interface SaveTemplateItemsResult {
   editUrl: string;
   updatedAt: string;
   items: TemplateGridItem[];
+  similarityMatch?: TemplateSimilarityMatch | null;
 }
 
 export interface PlaceTemplateCardResult {
@@ -89,6 +102,7 @@ export interface PlaceTemplateCardResult {
   emptySlots: number;
   editUrl: string;
   updatedAt: string;
+  similarityMatch?: TemplateSimilarityMatch | null;
 }
 
 export interface UploadSlotImageResult {
@@ -120,6 +134,7 @@ export interface TemplateDraftMutationResult {
   cardCount: number;
   skippedCount: number;
   editUrl: string;
+  similarityMatch?: TemplateSimilarityMatch | null;
 }
 
 export class ApiRequestError extends Error {

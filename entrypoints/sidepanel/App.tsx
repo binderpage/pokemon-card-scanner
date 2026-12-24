@@ -1,4 +1,5 @@
 import {
+  IconAlertTriangle,
   IconBook2,
   IconCheck,
   IconCopy,
@@ -42,6 +43,7 @@ import {
   type RemoteBinderItem,
   type RemoteTemplateDraft,
   type TemplateDraftMutationResult,
+  type TemplateSimilarityMatch,
   appendCardsToBinder,
   createBinderWithCards,
   createTemplateDraftWithCards,
@@ -140,6 +142,11 @@ function slotDisplayNumber(
   const sorted = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
   const idx = sorted.findIndex((item) => item.i === itemId);
   return idx >= 0 ? idx + 1 : null;
+}
+
+/** 相似度提示静音签名：仅按命中类型与目标模板 ID 区分，避免同模板百分比微调反复弹窗，升级为 exact 或命中其他模板时会重新提醒。 */
+function similarityMatchKey(match: TemplateSimilarityMatch): string {
+  return `${match.kind}:${match.id}`;
 }
 
 function isMacPlatform(): boolean {
@@ -312,6 +319,15 @@ export default function App() {
   const [lastPlacedSlot, setLastPlacedSlot] = useState<LastPlacedSlot | null>(
     null
   );
+  const [similarityMatch, setSimilarityMatch] =
+    useState<TemplateSimilarityMatch | null>(null);
+  const [dismissedSimilarityKey, setDismissedSimilarityKey] = useState<
+    string | null
+  >(null);
+  const createdDraftSimilarityRef = useRef<{
+    id: string;
+    match: TemplateSimilarityMatch | null;
+  } | null>(null);
   const lastPlacedSlotRef = useRef<LastPlacedSlot | null>(null);
   lastPlacedSlotRef.current = lastPlacedSlot;
   const pendingScanSlotRef = useRef<TemplateGridItem | null>(null);
@@ -374,6 +390,21 @@ export default function App() {
         const saved = res[SELECTION_STORAGE_KEY] as
           | Partial<SavedSelection>
           | undefined;
+        // 优先用本地缓存秒开登录态与列表，避免每次打开侧边栏都卡在 Checking session
+        const cached = res[ACCOUNT_CACHE_KEY] as
+          | Partial<CachedAccountData>
+          | undefined;
+        const cachedDrafts =
+          cached?.authData?.user?.id && Array.isArray(cached.drafts)
+            ? cached.drafts
+            : null;
+        if (cached?.authData?.user?.id) {
+          hasCachedAccountRef.current = true;
+          setAuthData(cached.authData);
+          setDrafts(cachedDrafts ?? []);
+          setAuthLoading(false);
+        }
+
         if (saved?.mode === 'binder' || saved?.mode === 'template') {
           setTargetMode(saved.mode);
         }
@@ -381,18 +412,17 @@ export default function App() {
           setSelectedBinderId(saved.binderId);
         }
         if (typeof saved?.templateId === 'string') {
-          setSelectedTemplateId(saved.templateId);
-        }
-
-        // 优先用本地缓存秒开登录态与列表，避免每次打开侧边栏都卡在 Checking session
-        const cached = res[ACCOUNT_CACHE_KEY] as
-          | Partial<CachedAccountData>
-          | undefined;
-        if (cached?.authData?.user?.id) {
-          hasCachedAccountRef.current = true;
-          setAuthData(cached.authData);
-          setDrafts(Array.isArray(cached.drafts) ? cached.drafts : []);
-          setAuthLoading(false);
+          // 若本地已有草稿缓存且旧 templateId 已发布或删除，直接回退到有效草稿或空值，避免请求失效 draftId 报错
+          if (cachedDrafts) {
+            const validSaved = cachedDrafts.some(
+              (d) => d.id === saved.templateId
+            );
+            setSelectedTemplateId(
+              validSaved ? saved.templateId : (cachedDrafts[0]?.id ?? '')
+            );
+          } else {
+            setSelectedTemplateId(saved.templateId);
+          }
         }
 
         setStorageReady(true);
@@ -615,6 +645,11 @@ export default function App() {
                 lastPlacedSlotRef.current = syncedLastPlaced;
                 setLastPlacedSlot(syncedLastPlaced);
               }
+            }
+            // enqueueDraftMutation 保证同草稿写入严格 FIFO 串行，只要仍在当前草稿就同步最新服务端检测结果，
+            // 避免后续排队写入失败回滚时丢失前一次成功的相似度提示。
+            if (res.similarityMatch !== undefined) {
+              setSimilarityMatch(res.similarityMatch);
             }
           }
 
@@ -904,6 +939,8 @@ export default function App() {
       setDraftItems([]);
       setTargetSlotId(null);
       setLastPlacedSlot(null);
+      setSimilarityMatch(null);
+      setDismissedSimilarityKey(null);
       pendingScanSlotRef.current = null;
       setCropSession(null);
       setBinderResult(null);
@@ -944,6 +981,7 @@ export default function App() {
       if (!draftId) {
         setDraftItems([]);
         setTargetSlotId(null);
+        setSimilarityMatch(null);
         setDraftLoading(false);
         return;
       }
@@ -954,6 +992,7 @@ export default function App() {
         if (!detail) {
           setDraftItems([]);
           setTargetSlotId(null);
+          setSimilarityMatch(null);
           return;
         }
         const normalized = withEmptyItems(detail.items, {
@@ -961,6 +1000,9 @@ export default function App() {
           rows: detail.rows,
         });
         setDraftItems(normalized);
+        if (detail.similarityMatch !== undefined) {
+          setSimilarityMatch(detail.similarityMatch);
+        }
         if (!silent && !pendingScanSlotRef.current) {
           setTargetSlotId(findNextEmptySlot(normalized)?.i ?? null);
         }
@@ -978,6 +1020,19 @@ export default function App() {
         );
       } catch (err) {
         if (seq !== draftFetchSeqRef.current) return;
+        // 草稿已在主站发布或删除时静默清理失效选中态，避免在未选中模板的空态下残留 Template draft not found 报错
+        if (
+          err instanceof ApiRequestError &&
+          (err.status === 404 || err.code === 'DRAFT_NOT_FOUND')
+        ) {
+          setDraftItems([]);
+          setTargetSlotId(null);
+          setSimilarityMatch(null);
+          setActionError(null);
+          setDrafts((prev) => prev.filter((d) => d.id !== draftId));
+          setSelectedTemplateId((cur) => (cur === draftId ? '' : cur));
+          return;
+        }
         if (!silent) {
           setActionError(
             err instanceof Error ? err.message : 'Failed to load template grid'
@@ -993,18 +1048,30 @@ export default function App() {
   );
 
   const authUserId = authData?.user.id ?? null;
+  const activeDraftId = selectedDraft?.id ?? '';
   useEffect(() => {
     draftSaveSeqRef.current += 1;
     setDraftSaving(false);
     setTargetSlotId(null);
     setLastPlacedSlot(null);
+    setActionError(null);
+    if (
+      activeDraftId &&
+      createdDraftSimilarityRef.current?.id === activeDraftId
+    ) {
+      setSimilarityMatch(createdDraftSimilarityRef.current.match);
+      createdDraftSimilarityRef.current = null;
+    } else {
+      setSimilarityMatch(null);
+    }
+    setDismissedSimilarityKey(null);
     pendingScanSlotRef.current = null;
-    if (!authUserId || targetMode !== 'template' || !selectedTemplateId) {
-      if (!selectedTemplateId) setDraftItems([]);
+    if (!authUserId || targetMode !== 'template' || !activeDraftId) {
+      if (!activeDraftId) setDraftItems([]);
       return;
     }
-    void loadSelectedDraftDetail(selectedTemplateId);
-  }, [authUserId, targetMode, selectedTemplateId, loadSelectedDraftDetail]);
+    void loadSelectedDraftDetail(activeDraftId);
+  }, [authUserId, targetMode, activeDraftId, loadSelectedDraftDetail]);
 
   const binderOptions = useMemo<SearchableOption[]>(
     () =>
@@ -1143,6 +1210,9 @@ export default function App() {
                 slotDisplayNumber(persisted, moved.i) ?? prev.slotNumber,
             };
           });
+          if (res.similarityMatch !== undefined) {
+            setSimilarityMatch(res.similarityMatch);
+          }
           setDrafts((prev) =>
             prev.map((d) =>
               d.id === res.id
@@ -1507,6 +1577,10 @@ export default function App() {
         cards: [],
         sourceUrl,
       });
+      createdDraftSimilarityRef.current = {
+        id: res.id,
+        match: res.similarityMatch ?? null,
+      };
       setSelectedTemplateId(res.id);
       setTemplateResult({ ...res, created: true });
       await refreshAccountData(true);
@@ -1666,6 +1740,13 @@ export default function App() {
     lastPlacedSlot.templateId === selectedDraft.id
       ? lastPlacedSlot
       : null;
+
+  const similarityWarning = useMemo(() => {
+    if (!similarityMatch) return null;
+    return dismissedSimilarityKey === similarityMatchKey(similarityMatch)
+      ? null
+      : similarityMatch;
+  }, [similarityMatch, dismissedSimilarityKey]);
 
   const scanningSlotNumber =
     isTemplateWorkbench && targetSlotId
@@ -1913,6 +1994,66 @@ export default function App() {
 
             {/* 核心 Grid 编辑器（固定在上方，避免扫描结果出现/收起时引起上下跳动） */}
             <section className="space-y-3">
+              {selectedDraft && similarityWarning && (
+                <div
+                  className="flex items-start justify-between gap-2 rounded-xl border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning"
+                  role="status"
+                >
+                  <div className="flex min-w-0 items-start gap-2">
+                    <IconAlertTriangle
+                      className="mt-0.5 size-4 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span
+                      className="min-w-0 line-clamp-2 leading-snug"
+                      title={similarityWarning.title || 'Untitled'}
+                    >
+                      <span>
+                        {similarityWarning.kind === 'exact'
+                          ? 'Matches published template '
+                          : similarityWarning.kind === 'source'
+                            ? 'Source link already used by '
+                            : 'Very similar to '}
+                      </span>
+                      <span className="font-medium">
+                        {`“${similarityWarning.title || 'Untitled'}”`}
+                      </span>
+                      {similarityWarning.kind === 'similar' ? (
+                        <span className="tabular-nums">
+                          {` (${similarityWarning.similarity}% match)`}
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <a
+                      href={`${SITE_BASE_URL}/binder-template/${similarityWarning.id}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80"
+                    >
+                      <span>View</span>
+                      <IconExternalLink
+                        className="size-3"
+                        aria-hidden="true"
+                      />
+                    </a>
+                    <button
+                      type="button"
+                      aria-label="Dismiss similarity warning"
+                      onClick={() =>
+                        setDismissedSimilarityKey(
+                          similarityMatchKey(similarityWarning)
+                        )
+                      }
+                      className="flex size-5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-warning/15"
+                    >
+                      <IconX className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {selectedDraft ? (
                 <TemplateGridEditor
                   layout={{
