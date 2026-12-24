@@ -6,6 +6,7 @@ const rawR2Url = (
   import.meta.env.VITE_R2_PUBLIC_URL || 'https://r2.binderpage.com'
 ).replace(/\/+$/, '');
 
+export const IS_DEV = import.meta.env.DEV;
 export const SITE_BASE_URL = rawSiteUrl;
 export const R2_PUBLIC_BASE_URL = rawR2Url;
 export const EXTENSION_SOURCE = 'chrome_extension';

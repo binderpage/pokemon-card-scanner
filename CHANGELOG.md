@@ -4,6 +4,17 @@ All notable changes to **Pokemon Card Scanner** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-24
+
+### Added
+- **Full Binder Page Scanning (`Page`)**: Click any full binder page image on a webpage (or drag to crop), align the grid overlay with persistent margin/gap sliders (`Margin X/Y`, `Gap X/Y`), and batch-identify every card locally across supported languages.
+- **Batch Save for Both Binder & Template**: Save full-page scan results directly to the active Binder (`Add to Binder (N)`) or Template draft (`Fill Template (N)`), using the target's `cols×rows` layout.
+- **Logged-Out & Empty-State Page Scan**: Allow scanning and previewing full binder pages even when signed out or before selecting a draft; saving requires signing in and choosing an unlocked Binder or Template draft.
+
+### Changed
+- **Unified Signed-In Workbench**: Restricted the dashed **Scan any Pokémon card** onboarding card to the logged-out state only. Signed-in **Binder** and **Template** views now share a consistent top `Save to` target selector with both **Scan Card** and **Page** actions available (including in the Template empty state).
+- **Static Page Scan Results**: Removed click-to-cycle candidate switching after page recognition, showing a concise matched-count summary, hover tooltips (name, number, confidence), and an **Adjust grid** action.
+
 ## [0.1.3] - 2026-12-20
 
 ### Added

@@ -16,6 +16,7 @@ import {
   type CropStateValue,
   ImageCropDialog,
 } from '@/components/template/image-crop-dialog';
+import { PageGridScanDialog } from '@/components/template/page-grid-scan-dialog';
 import { TemplateGridEditor } from '@/components/template/template-grid-editor';
 import {
   AlertDialog,
@@ -72,7 +73,7 @@ import {
   loadFingerprintIndex,
   matchFingerprint,
 } from '@/lib/card-identifier';
-import { SITE_BASE_URL, cardImageUrl } from '@/lib/config';
+import { IS_DEV, SITE_BASE_URL, cardImageUrl } from '@/lib/config';
 import {
   CARD_LOCALES,
   CARD_LOCALE_META,
@@ -343,6 +344,12 @@ export default function App() {
     aspect: number;
     initialCrop?: CropStateValue;
   } | null>(null);
+  const [pageScanSession, setPageScanSession] = useState<{
+    canvas: HTMLCanvasElement;
+    previewUrl: string;
+    sourceUrl: string;
+  } | null>(null);
+  const [fillingPage, setFillingPage] = useState(false);
 
   const isMac = useMemo(() => isMacPlatform(), []);
   const [scanShortcut, setScanShortcut] = useState(
@@ -834,7 +841,15 @@ export default function App() {
       setScanning(false);
       setScanError(null);
       try {
-        const { canvas } = await cropCapturedPayload(payload);
+        const { canvas, previewUrl } = await cropCapturedPayload(payload);
+        if (payload.mode === 'page') {
+          setPageScanSession({
+            canvas,
+            previewUrl,
+            sourceUrl: payload.sourceUrl,
+          });
+          return;
+        }
         const fp = extractFingerprintFromSource(canvas);
         lastFingerprintRef.current = fp;
         await runMatchWithFingerprint(fp, locale, 'scan');
@@ -905,8 +920,117 @@ export default function App() {
     setScanning(true);
     chrome.runtime.sendMessage({
       type: 'START_SCAN',
+      mode: 'card',
     } satisfies ExtensionMessage);
   };
+
+  const handleStartPageScan = () => {
+    if (submitting || draftSaving || uploadingItemId) return;
+    setScanError(null);
+    setActionError(null);
+    setScanning(true);
+    chrome.runtime.sendMessage({
+      type: 'START_SCAN',
+      mode: 'page',
+    } satisfies ExtensionMessage);
+  };
+
+  const handleConfirmPageFill = useCallback(
+    async (
+      filledCells: Array<{
+        x: number;
+        y: number;
+        externalId: string;
+        meta: IndexedCardMeta;
+        locale: CardLocale;
+      }>
+    ) => {
+      if (filledCells.length === 0) return;
+
+      if (targetMode === 'binder') {
+        if (!selectedBinder || selectedBinder.locked) return;
+        setFillingPage(true);
+        setActionError(null);
+        setBinderResult(null);
+        try {
+          const res = await appendCardsToBinder({
+            binderId: selectedBinder.id,
+            pageIndex: resolveLastOccupiedPage(selectedBinder),
+            cards: filledCells.map((cell) => ({
+              locale: cell.locale,
+              externalId: cell.externalId,
+            })),
+          });
+          setBinderResult(res);
+          setAuthData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((item) =>
+                    item.id === selectedBinder.id
+                      ? {
+                          ...item,
+                          cardCount:
+                            item.cardCount +
+                            (res.addedCount || filledCells.length),
+                        }
+                      : item
+                  ),
+                }
+              : prev
+          );
+          void refreshAccountData(true);
+          setPageScanSession(null);
+        } catch (err) {
+          if (err instanceof ApiRequestError && err.status === 401) {
+            setAuthData(null);
+            setDrafts([]);
+          }
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to add scanned page to binder'
+          );
+        } finally {
+          setFillingPage(false);
+        }
+        return;
+      }
+
+      if (!selectedDraft) return;
+      setFillingPage(true);
+      setActionError(null);
+      try {
+        for (const cell of filledCells) {
+          const targetSlot = draftItemsRef.current.find(
+            (it) => it.x === cell.x && it.y === cell.y
+          );
+          if (!targetSlot) continue;
+          await placeMatchIntoTemplateSlot(
+            selectedDraft,
+            targetSlot,
+            {
+              externalId: cell.externalId,
+              score: 1,
+              meta: cell.meta,
+            },
+            cell.locale,
+            { isHotSwap: false }
+          );
+        }
+        setPageScanSession(null);
+      } finally {
+        setFillingPage(false);
+      }
+    },
+    [
+      targetMode,
+      selectedBinder,
+      selectedDraft,
+      placeMatchIntoTemplateSlot,
+      refreshAccountData,
+    ]
+  );
 
   const handleLocaleSwitch = (nextLocale: CardLocale) => {
     setLocale(nextLocale);
@@ -1610,7 +1734,7 @@ export default function App() {
   // 侧边栏内快捷键：扫描中按 ESC 直接退出框选；Alt+Shift+A 随时触发识卡；Enter 触发下一步扫描/添加
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (signOutOpen || cropSession) return;
+      if (signOutOpen || cropSession || pageScanSession) return;
 
       if (event.key === 'Escape' || event.code === 'Escape') {
         const target = event.target as HTMLElement | null;
@@ -1992,6 +2116,60 @@ export default function App() {
               />
             </section>
 
+            {/* 扫描工具栏：与 Binder 模式统一，同时提供单卡 Scan Card 和整页 Page */}
+            <section className="space-y-2.5">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="default"
+                  disabled={submitting || draftSaving || Boolean(uploadingItemId)}
+                  onClick={() => {
+                    if (selectedDraft) {
+                      handleScanNextTemplateSlot();
+                    } else {
+                      handleStartScan();
+                    }
+                  }}
+                  className="flex-1"
+                >
+                  {scanning ? (
+                    <>
+                      <IconLoader2 className="size-4 animate-spin" />
+                      <span>Click a card or drag…</span>
+                    </>
+                  ) : (
+                    <>
+                      <IconFocus2 className="size-4" />
+                      <span>Scan Card</span>
+                    </>
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="default"
+                  disabled={
+                    scanning ||
+                    submitting ||
+                    draftSaving ||
+                    Boolean(uploadingItemId)
+                  }
+                  onClick={handleStartPageScan}
+                  title="Scan a full binder page image"
+                  className="shrink-0"
+                >
+                  <IconLayoutGrid className="size-4" />
+                  <span>Page</span>
+                </Button>
+                <ShortcutKeycaps
+                  shortcut={scanShortcut}
+                  isMac={isMac}
+                  title="Keyboard shortcut"
+                  className="shrink-0"
+                />
+              </div>
+            </section>
+
             {/* 核心 Grid 编辑器（固定在上方，避免扫描结果出现/收起时引起上下跳动） */}
             <section className="space-y-3">
               {selectedDraft && similarityWarning && (
@@ -2077,7 +2255,6 @@ export default function App() {
                   }
                   onScanEmptySlot={handleScanEmptySlot}
                   onRescanSlot={handleRescanSlot}
-                  onScanNext={handleScanNextTemplateSlot}
                   onRequestUpload={handleRequestUpload}
                   onDropImageFile={(item, file) =>
                     void handleOpenCropForFile(item, file)
@@ -2143,8 +2320,184 @@ export default function App() {
 
             {renderMatchResultSection()}
           </>
+        ) : authData ? (
+          /* 已登录 Binder 工作台：顶部选卡册 → 紧凑 Scan Card / Page 工具栏 → 识卡结果与添加操作 */
+          <>
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Save to
+                </span>
+                {selectedBinder && (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {selectedBinder.layout.cols}×{selectedBinder.layout.rows} ·{' '}
+                    {selectedBinder.cardCount} cards
+                  </span>
+                )}
+              </div>
+
+              <Tabs
+                value={targetMode}
+                onValueChange={(value) => {
+                  if (value === 'binder' || value === 'template') {
+                    setTargetMode(value);
+                    setActionError(null);
+                  }
+                }}
+              >
+                <TabsList className="w-full">
+                  <TabsTrigger value="binder">
+                    <IconBook2 className="size-3.5" />
+                    <span>Binder</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="template">
+                    <IconLayoutGrid className="size-3.5" />
+                    <span>Template</span>
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              <SearchableSelect
+                options={binderOptions}
+                value={selectedBinderId}
+                placeholder="Select or create binder"
+                searchPlaceholder="Search binders…"
+                emptyHint="No binders yet — type a name to create"
+                createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
+                renderCreateExtra={() =>
+                  renderGridPicker(
+                    newBinderGrid,
+                    setNewBinderGrid,
+                    !authData.isPro
+                  )
+                }
+                busy={submitting}
+                onSelect={handleSelectBinder}
+                onCreate={handleCreateBinder}
+              />
+            </section>
+
+            {/* 扫描工具栏：同时提供单卡 Scan Card 和整页 Page */}
+            <section className="space-y-2.5">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="default"
+                  onClick={handleStartScan}
+                  className="flex-1"
+                >
+                  {scanning ? (
+                    <>
+                      <IconLoader2 className="size-4 animate-spin" />
+                      <span>Click a card or drag…</span>
+                    </>
+                  ) : (
+                    <>
+                      <IconFocus2 className="size-4" />
+                      <span>{activeMatch ? 'Scan Another Card' : 'Scan Card'}</span>
+                    </>
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="default"
+                  disabled={scanning}
+                  onClick={handleStartPageScan}
+                  title="Scan a full binder page image"
+                  className="shrink-0"
+                >
+                  <IconLayoutGrid className="size-4" />
+                  <span>Page</span>
+                </Button>
+                <ShortcutKeycaps
+                  shortcut={scanShortcut}
+                  isMac={isMac}
+                  title="Keyboard shortcut"
+                  className="shrink-0"
+                />
+              </div>
+
+              {scanError && (
+                <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  {scanError}
+                </div>
+              )}
+
+              {activeMatch && (
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    className="flex-1"
+                    onClick={handleAddAndScanNext}
+                    disabled={
+                      submitting ||
+                      !activeMatch ||
+                      !selectedBinder ||
+                      selectedBinder.locked
+                    }
+                  >
+                    {submitting ? (
+                      <IconLoader2 className="size-4 animate-spin" />
+                    ) : (
+                      <IconFocus2 className="size-4" />
+                    )}
+                    <span>Add &amp; Scan Next</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="shrink-0"
+                    title="Add to Binder only"
+                    onClick={handleAddButtonClick}
+                    disabled={
+                      submitting ||
+                      !activeMatch ||
+                      !selectedBinder ||
+                      selectedBinder.locked
+                    }
+                  >
+                    <IconBook2 className="size-4" />
+                    <span>Add</span>
+                  </Button>
+                </div>
+              )}
+
+              {actionError && (
+                <p className="text-xs text-destructive">{actionError}</p>
+              )}
+
+              {binderResult && (
+                <div className="flex items-center justify-between rounded-xl bg-success/10 px-3 py-2 text-xs text-success">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <IconCheck className="size-3.5 shrink-0" />
+                    <span>
+                      {binderResult.created
+                        ? binderResult.addedCount > 0
+                          ? 'Created binder & added card'
+                          : 'Created binder'
+                        : binderResult.addedCount > 1
+                          ? `Added ${binderResult.addedCount} cards to binder`
+                          : 'Added to binder'}
+                    </span>
+                  </span>
+                  <a
+                    href={binderResult.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium underline underline-offset-4"
+                  >
+                    <span>Open</span>
+                    <IconExternalLink className="size-3.5" />
+                  </a>
+                </div>
+              )}
+            </section>
+
+            {renderMatchResultSection()}
+          </>
         ) : (
-          /* 未登录态 & 已登录 Binder 模式：保持原有扫描优先流程 */
+          /* 未登录态：仅在未登录时展示虚线大引导卡片 */
           <>
             {!activeMatch && !matching ? (
               <section className="space-y-2.5">
@@ -2162,24 +2515,38 @@ export default function App() {
                     </p>
                   </div>
 
-                  <Button
-                    type="button"
-                    size="lg"
-                    onClick={handleStartScan}
-                    className="mt-1 w-full"
-                  >
-                    {scanning ? (
-                      <>
-                        <IconLoader2 className="size-4 animate-spin" />
-                        <span>Click a card or drag on page…</span>
-                      </>
-                    ) : (
-                      <>
-                        <IconFocus2 className="size-4" />
-                        <span>Scan Card on Page</span>
-                      </>
-                    )}
-                  </Button>
+                  <div className="mt-1 flex w-full items-center gap-2">
+                    <Button
+                      type="button"
+                      size="lg"
+                      onClick={handleStartScan}
+                      className="flex-1"
+                    >
+                      {scanning ? (
+                        <>
+                          <IconLoader2 className="size-4 animate-spin" />
+                          <span>Click a card or drag…</span>
+                        </>
+                      ) : (
+                        <>
+                          <IconFocus2 className="size-4" />
+                          <span>Scan Card on Page</span>
+                        </>
+                      )}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="lg"
+                      disabled={scanning}
+                      onClick={handleStartPageScan}
+                      title="Scan a full binder page image"
+                      className="shrink-0"
+                    >
+                      <IconLayoutGrid className="size-4" />
+                      <span>Page</span>
+                    </Button>
+                  </div>
 
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <span>Shortcut</span>
@@ -2218,6 +2585,18 @@ export default function App() {
                       </>
                     )}
                   </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="default"
+                    disabled={scanning}
+                    onClick={handleStartPageScan}
+                    title="Scan a full binder page image"
+                    className="shrink-0"
+                  >
+                    <IconLayoutGrid className="size-4" />
+                    <span>Page</span>
+                  </Button>
                   <ShortcutKeycaps
                     shortcut={scanShortcut}
                     isMac={isMac}
@@ -2241,12 +2620,6 @@ export default function App() {
                 <span className="text-xs font-medium text-muted-foreground">
                   Save to
                 </span>
-                {authData && selectedBinder && (
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {selectedBinder.layout.cols}×{selectedBinder.layout.rows} ·{' '}
-                    {selectedBinder.cardCount} cards
-                  </span>
-                )}
               </div>
 
               <Tabs
@@ -2270,12 +2643,12 @@ export default function App() {
                 </TabsList>
               </Tabs>
 
-              {authLoading && !authData ? (
+              {authLoading ? (
                 <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/40 px-3 py-6 text-xs text-muted-foreground">
                   <IconLoader2 className="size-4 animate-spin" />
                   <span>Signing in…</span>
                 </div>
-              ) : !authData ? (
+              ) : (
                 <div className="flex flex-col items-center gap-2.5 rounded-xl bg-muted/40 px-3 py-4 text-center">
                   <p className="text-xs leading-relaxed text-muted-foreground">
                     Sign in to save identified cards to your Binder or Template
@@ -2301,92 +2674,6 @@ export default function App() {
                         : 'Sign in to BinderPage'}
                     </span>
                   </Button>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <SearchableSelect
-                    options={binderOptions}
-                    value={selectedBinderId}
-                    placeholder="Select or create binder"
-                    searchPlaceholder="Search binders…"
-                    emptyHint="No binders yet — type a name to create"
-                    createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
-                    renderCreateExtra={() =>
-                      renderGridPicker(
-                        newBinderGrid,
-                        setNewBinderGrid,
-                        !authData.isPro
-                      )
-                    }
-                    busy={submitting}
-                    onSelect={handleSelectBinder}
-                    onCreate={handleCreateBinder}
-                  />
-
-                  <div className="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      className="flex-1"
-                      onClick={handleAddAndScanNext}
-                      disabled={
-                        submitting ||
-                        !activeMatch ||
-                        !selectedBinder ||
-                        selectedBinder.locked
-                      }
-                    >
-                      {submitting ? (
-                        <IconLoader2 className="size-4 animate-spin" />
-                      ) : (
-                        <IconFocus2 className="size-4" />
-                      )}
-                      <span>Add &amp; Scan Next</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="shrink-0"
-                      title="Add to Binder only"
-                      onClick={handleAddButtonClick}
-                      disabled={
-                        submitting ||
-                        !activeMatch ||
-                        !selectedBinder ||
-                        selectedBinder.locked
-                      }
-                    >
-                      <IconBook2 className="size-4" />
-                      <span>Add</span>
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {actionError && (
-                <p className="text-xs text-destructive">{actionError}</p>
-              )}
-
-              {binderResult && (
-                <div className="flex items-center justify-between rounded-xl bg-success/10 px-3 py-2 text-xs text-success">
-                  <span className="inline-flex items-center gap-1.5 font-medium">
-                    <IconCheck className="size-3.5 shrink-0" />
-                    <span>
-                      {binderResult.created
-                        ? binderResult.addedCount > 0
-                          ? 'Created binder & added card'
-                          : 'Created binder'
-                        : 'Added to binder'}
-                    </span>
-                  </span>
-                  <a
-                    href={binderResult.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium underline underline-offset-4"
-                  >
-                    <span>Open</span>
-                    <IconExternalLink className="size-3.5" />
-                  </a>
                 </div>
               )}
             </section>
@@ -2429,6 +2716,14 @@ export default function App() {
               <span className="truncate text-xs font-medium text-foreground">
                 {authData.user.name || authData.user.email}
               </span>
+              {IS_DEV && (
+                <span
+                  title={`Dev build · ${SITE_BASE_URL}`}
+                  className="shrink-0 rounded bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tracking-wider text-warning"
+                >
+                  DEV
+                </span>
+              )}
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
@@ -2487,6 +2782,14 @@ export default function App() {
                 className="hidden h-[15px] w-auto translate-y-[1.5px] dark:block"
               />
               <IconExternalLink className="ml-0.5 size-3 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover:opacity-100" />
+              {IS_DEV && (
+                <span
+                  title={`Dev build · ${SITE_BASE_URL}`}
+                  className="ml-1 shrink-0 rounded bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tracking-wider text-warning"
+                >
+                  DEV
+                </span>
+              )}
             </a>
             <Button
               type="button"
@@ -2557,6 +2860,36 @@ export default function App() {
         busy={Boolean(uploadingItemId)}
         onCancel={() => setCropSession(null)}
         onConfirm={handleCropConfirm}
+      />
+
+      {/* 整页卡册截图切分与批量识卡弹窗 */}
+      <PageGridScanDialog
+        open={Boolean(pageScanSession)}
+        canvas={pageScanSession?.canvas ?? null}
+        previewUrl={pageScanSession?.previewUrl ?? null}
+        cols={
+          isTemplateWorkbench
+            ? (selectedDraft?.cols ?? 3)
+            : (selectedBinder?.layout.cols ?? 3)
+        }
+        rows={
+          isTemplateWorkbench
+            ? (selectedDraft?.rows ?? 3)
+            : (selectedBinder?.layout.rows ?? 3)
+        }
+        locale={locale}
+        filling={fillingPage}
+        targetKind={targetMode}
+        canFill={
+          isTemplateWorkbench
+            ? Boolean(selectedDraft)
+            : Boolean(authData && selectedBinder && !selectedBinder.locked)
+        }
+        onLocaleChange={(next) => setLocale(next)}
+        onCancel={() => {
+          if (!fillingPage) setPageScanSession(null);
+        }}
+        onConfirmFill={(cells) => void handleConfirmPageFill(cells)}
       />
     </div>
   );

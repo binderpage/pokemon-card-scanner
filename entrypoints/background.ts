@@ -1,5 +1,9 @@
-import { SITE_BASE_URL, loginPopupUrl } from '../lib/config';
-import type { CapturedCropPayload, ExtensionMessage } from '../lib/messages';
+import { IS_DEV, SITE_BASE_URL, loginPopupUrl } from '../lib/config';
+import type {
+  CapturedCropPayload,
+  ExtensionMessage,
+  ScanMode,
+} from '../lib/messages';
 
 const CONTEXT_MENU_ID = 'identify-pokemon-card';
 const PENDING_CAPTURE_KEY = 'pci_pending_capture_v1';
@@ -8,6 +12,7 @@ export const PENDING_SCAN_RESULT_KEY = 'pci_pending_scan_result_v1';
 interface PendingCapture {
   screenshotDataUrl: string;
   tabId: number;
+  mode: ScanMode;
 }
 
 let loginWindowId: number | null = null;
@@ -105,7 +110,10 @@ async function cancelActiveScan(): Promise<void> {
   sendRuntimeMessageSafe({ type: 'CROP_CANCELLED' });
 }
 
-async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
+async function startScanOnActiveTab(
+  explicitTab?: chrome.tabs.Tab,
+  scanMode: ScanMode = 'card'
+) {
   const scanToken = ++activeScanToken;
   try {
     let tab = explicitTab;
@@ -143,19 +151,31 @@ async function startScanOnActiveTab(explicitTab?: chrome.tabs.Tab) {
     }
 
     activeScanTabId = tab.id;
-    sendRuntimeMessageSafe({ type: 'SCAN_STARTED' });
+    sendRuntimeMessageSafe({ type: 'SCAN_STARTED', mode: scanMode });
 
     const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
       format: 'png',
     });
     if (scanToken !== activeScanToken) return;
 
-    await savePendingCapture({ screenshotDataUrl: dataUrl, tabId: tab.id });
+    await savePendingCapture({
+      screenshotDataUrl: dataUrl,
+      tabId: tab.id,
+      mode: scanMode,
+    });
     if (scanToken !== activeScanToken) {
       await clearPendingCapture();
       return;
     }
 
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (mode: ScanMode) => {
+        (window as unknown as { __pci_scan_mode__?: ScanMode }).__pci_scan_mode__ =
+          mode;
+      },
+      args: [scanMode],
+    });
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ['crop-overlay.js'],
@@ -227,15 +247,24 @@ async function openLoginPopup() {
   }
 }
 
+function applyDevBadge() {
+  if (!IS_DEV) return;
+  void chrome.action.setBadgeText({ text: 'DEV' });
+  void chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+  void chrome.action.setBadgeTextColor?.({ color: '#111827' });
+}
+
 export default defineBackground(() => {
   // 点击工具栏图标直接打开 Side Panel
   void chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true });
+  applyDevBadge();
 
   chrome.runtime.onInstalled.addListener(() => {
+    applyDevBadge();
     chrome.contextMenus.removeAll(() => {
       chrome.contextMenus.create({
         id: CONTEXT_MENU_ID,
-        title: 'Scan Pokemon Card',
+        title: IS_DEV ? 'Scan Pokemon Card (DEV)' : 'Scan Pokemon Card',
         contexts: ['page', 'image'],
       });
     });
@@ -299,7 +328,7 @@ export default defineBackground(() => {
   chrome.runtime.onMessage.addListener(
     (message: ExtensionMessage, sender, sendResponse) => {
       if (message.type === 'START_SCAN') {
-        void startScanOnActiveTab();
+        void startScanOnActiveTab(undefined, message.mode ?? 'card');
         sendResponse({ ok: true });
         return false;
       }
@@ -340,6 +369,7 @@ export default defineBackground(() => {
             rect: message.rect,
             sourceUrl: message.sourceUrl,
             sourceTitle: message.sourceTitle,
+            mode: pending.mode ?? 'card',
           };
 
           // 先写入 session storage 兜底，防止首次打开 Side Panel 时监听尚未就绪丢结果

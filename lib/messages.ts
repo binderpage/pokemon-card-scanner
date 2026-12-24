@@ -1,3 +1,5 @@
+export type ScanMode = 'card' | 'page';
+
 export interface CropRect {
   x: number;
   y: number;
@@ -12,11 +14,12 @@ export interface CapturedCropPayload {
   rect: CropRect;
   sourceUrl: string;
   sourceTitle: string;
+  mode?: ScanMode;
 }
 
 export type ExtensionMessage =
-  | { type: 'START_SCAN' }
-  | { type: 'SCAN_STARTED' }
+  | { type: 'START_SCAN'; mode?: ScanMode }
+  | { type: 'SCAN_STARTED'; mode?: ScanMode }
   | { type: 'CANCEL_SCAN' }
   | {
       type: 'CROP_SELECTED';

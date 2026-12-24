@@ -1,4 +1,4 @@
-import type { ExtensionMessage } from '../lib/messages';
+import type { ExtensionMessage, ScanMode } from '../lib/messages';
 
 const HOST_ID = '__pokemon_card_identifier_overlay__';
 const CANCEL_EVENT = '__pci_cancel_scan__';
@@ -11,13 +11,15 @@ interface CardRect {
 }
 
 /**
- * 检测鼠标下方是否存在单张卡牌尺寸与比例的图像元素（img / canvas / 背景图）。
- * 仅匹配单卡比例（约 63:88，容差 0.58–0.88）与合理尺寸，避免误选中整页 9 格卡册大图。
+ * 检测鼠标下方是否存在目标图像元素（img / canvas / 背景图）。
+ * - card 模式：仅匹配单卡比例（约 63:88，容差 0.58–0.88）与单卡尺寸，避免误选中整页 9 格大图；
+ * - page 模式：允许选中整页卡册大图（最小 100×100，宽高比 0.45–2.2），一键点选整张图。
  */
 function findCardRectAtPoint(
   host: HTMLElement,
   clientX: number,
-  clientY: number
+  clientY: number,
+  mode: ScanMode
 ): CardRect | null {
   const prevPointer = host.style.pointerEvents;
   host.style.pointerEvents = 'none';
@@ -26,6 +28,7 @@ function findCardRectAtPoint(
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  const isPageMode = mode === 'page';
 
   for (const el of elements) {
     if (el === host || el === document.documentElement || el === document.body) {
@@ -47,6 +50,17 @@ function findCardRectAtPoint(
     const bottom = Math.min(vh, r.bottom);
     const width = right - x;
     const height = bottom - y;
+
+    if (isPageMode) {
+      if (width < 100 || height < 100) {
+        continue;
+      }
+      const ratio = width / height;
+      if (ratio >= 0.45 && ratio <= 2.2) {
+        return { x, y, width, height };
+      }
+      continue;
+    }
 
     if (width < 40 || height < 56 || width > 620 || height > 860) {
       continue;
@@ -172,10 +186,19 @@ export default defineUnlistedScript(() => {
   const backdrop = document.createElement('div');
   backdrop.className = 'backdrop';
 
+  const scanMode: ScanMode =
+    (window as unknown as { __pci_scan_mode__?: ScanMode }).__pci_scan_mode__ ===
+    'page'
+      ? 'page'
+      : 'card';
+  const isPageMode = scanMode === 'page';
+
   const hint = document.createElement('div');
   hint.className = 'hint';
   const hintLabel = document.createElement('span');
-  hintLabel.textContent = 'Click a card or drag to select';
+  hintLabel.textContent = isPageMode
+    ? 'Click a binder page image or drag to select'
+    : 'Click a card or drag to select';
   const escButton = document.createElement('button');
   escButton.type = 'button';
   escButton.textContent = 'ESC';
@@ -186,7 +209,7 @@ export default defineUnlistedScript(() => {
   hoverBox.className = 'hover-box';
   const hoverBadge = document.createElement('div');
   hoverBadge.className = 'hover-badge';
-  hoverBadge.textContent = 'Click to scan';
+  hoverBadge.textContent = isPageMode ? 'Click to scan page' : 'Click to scan';
   hoverBox.appendChild(hoverBadge);
 
   const selection = document.createElement('div');
@@ -220,12 +243,16 @@ export default defineUnlistedScript(() => {
     selection.style.height = `${height}px`;
 
     if (width > 12 && height > 12) {
-      const ratio = width / height;
-      const ideal = 63 / 88;
-      const close = Math.abs(ratio - ideal) < 0.14;
-      badge.textContent = close
-        ? `${Math.round(width)}×${Math.round(height)} · Card ratio`
-        : `${Math.round(width)}×${Math.round(height)}`;
+      if (isPageMode) {
+        badge.textContent = `${Math.round(width)}×${Math.round(height)} · Binder page`;
+      } else {
+        const ratio = width / height;
+        const ideal = 63 / 88;
+        const close = Math.abs(ratio - ideal) < 0.14;
+        badge.textContent = close
+          ? `${Math.round(width)}×${Math.round(height)} · Card ratio`
+          : `${Math.round(width)}×${Math.round(height)}`;
+      }
     } else {
       badge.textContent = '';
     }
@@ -350,7 +377,8 @@ export default defineUnlistedScript(() => {
         hoveredCard = findCardRectAtPoint(
           host,
           lastHoverPoint.x,
-          lastHoverPoint.y
+          lastHoverPoint.y,
+          scanMode
         );
         if (hoveredCard) {
           hoverBox.style.display = 'block';
@@ -385,9 +413,10 @@ export default defineUnlistedScript(() => {
       return;
     }
 
-    // 单击（未拖拽）：若命中的是单张卡牌图，直接选中识别；否则进入两点框选模式
+    // 单击（未拖拽）：若命中的是目标图，直接选中识别；否则进入两点框选模式
     const cardAtClick =
-      hoveredCard ?? findCardRectAtPoint(host, event.clientX, event.clientY);
+      hoveredCard ??
+      findCardRectAtPoint(host, event.clientX, event.clientY, scanMode);
     if (cardAtClick) {
       submitRect(cardAtClick);
       return;

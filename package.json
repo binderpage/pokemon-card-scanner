@@ -1,6 +1,6 @@
 {
   "name": "pokemon-card-scanner",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Identify Pokemon TCG cards on any webpage by click or drag.",
   "type": "module",

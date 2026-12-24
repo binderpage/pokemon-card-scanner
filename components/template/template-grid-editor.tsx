@@ -1,6 +1,7 @@
 import {
   IconCrop,
   IconExternalLink,
+  IconLayoutGrid,
   IconLoader2,
   IconLock,
   IconPhotoPlus,
@@ -55,6 +56,7 @@ interface TemplateGridEditorProps {
   onScanEmptySlot: (item: TemplateGridItem) => void;
   onRescanSlot: (item: TemplateGridItem) => void;
   onScanNext?: () => void;
+  onScanPage?: () => void;
   onRequestUpload: (item: TemplateGridItem) => void;
   onDropImageFile: (item: TemplateGridItem, file: File) => void;
   onRequestCrop: (item: TemplateGridItem) => void;
@@ -249,6 +251,7 @@ export function TemplateGridEditor({
   onScanEmptySlot,
   onRescanSlot,
   onScanNext,
+  onScanPage,
   onRequestUpload,
   onDropImageFile,
   onRequestCrop,
@@ -441,6 +444,19 @@ export function TemplateGridEditor({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onScanPage && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={onScanPage}
+              title={`Select a full ${layout.cols}×${layout.rows} binder page image on page`}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <IconLayoutGrid className="size-3.5 text-muted-foreground" />
+              <span>Page</span>
+            </button>
+          )}
+
           {onScanNext && (
             <button
               type="button"
