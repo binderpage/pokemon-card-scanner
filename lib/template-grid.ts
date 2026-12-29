@@ -8,8 +8,10 @@ export const PAGE_INSET_X = 0.075;
 export const PAGE_INSET_Y = 0.04;
 export const PAGE_GAP = 0.02;
 
-/** 单张自定义上传图片的客户端体积上限（2 MB，与主站 image-upload.ts 一致）。 */
-export const CUSTOM_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** 单张自定义图片上传前的压缩目标上限（< 1 MB，预留余量至 950 KB）。 */
+export const UPLOAD_IMAGE_TARGET_MAX_BYTES = 950 * 1024;
+/** 选取本地原图时的客户端安全上限（20 MB；上传前会自动压缩到 < 1 MB）。 */
+export const CUSTOM_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 export const ALLOWED_IMAGE_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -455,7 +457,7 @@ export function validateImageFile(file: File): string | null {
     return 'Only PNG, JPEG, or WebP images are supported.';
   }
   if (file.size > CUSTOM_IMAGE_MAX_BYTES) {
-    return 'Image must be 2 MB or smaller.';
+    return 'Image must be 20 MB or smaller.';
   }
   return null;
 }
@@ -470,13 +472,79 @@ function loadHtmlImage(src: string, crossOrigin = false): Promise<HTMLImageEleme
   });
 }
 
-function canvasToPreferredDataUrl(canvas: HTMLCanvasElement, quality = 0.9): string {
-  const webp = canvas.toDataURL('image/webp', quality);
-  if (webp.startsWith('data:image/webp')) return webp;
-  return canvas.toDataURL('image/png');
+function encodeCanvasBlob(
+  canvas: HTMLCanvasElement,
+  mime: string,
+  quality?: number
+): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), mime, quality);
+  });
 }
 
-/** 将用户选中的本地图片压缩到最大边 1800px 的 WebP Data URL（用作无损二次裁剪的原图）。 */
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Failed to read compressed image'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Read failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/** 将 canvas 迭代压缩为体积严格小于 maxBytes（默认 < 1 MB）的 WebP/JPEG Blob。 */
+export async function canvasToCompressedBlob(
+  source: HTMLCanvasElement,
+  maxBytes = UPLOAD_IMAGE_TARGET_MAX_BYTES,
+  initialQuality = 0.9
+): Promise<Blob> {
+  const qualitySteps = [initialQuality, 0.82, 0.74, 0.66, 0.58, 0.5, 0.42];
+  let current = source;
+  const tempCanvases: HTMLCanvasElement[] = [];
+
+  try {
+    let bestBlob: Blob | null = null;
+    for (let scalePass = 0; scalePass < 4; scalePass++) {
+      for (const q of qualitySteps) {
+        const blob =
+          (await encodeCanvasBlob(current, 'image/webp', q)) ??
+          (await encodeCanvasBlob(current, 'image/jpeg', q));
+        if (!blob) continue;
+        if (!bestBlob || blob.size < bestBlob.size) {
+          bestBlob = blob;
+        }
+        if (blob.size <= maxBytes) {
+          return blob;
+        }
+      }
+      // 质量降到下限仍超限时，按 0.8 比例缩小分辨率再试
+      const nextW = Math.max(1, Math.round(current.width * 0.8));
+      const nextH = Math.max(1, Math.round(current.height * 0.8));
+      if (nextW === current.width && nextH === current.height) break;
+      const resized = document.createElement('canvas');
+      resized.width = nextW;
+      resized.height = nextH;
+      const ctx = resized.getContext('2d');
+      if (!ctx) break;
+      ctx.drawImage(current, 0, 0, nextW, nextH);
+      tempCanvases.push(resized);
+      current = resized;
+    }
+    if (bestBlob) return bestBlob;
+    const fallback = await encodeCanvasBlob(source, 'image/png');
+    if (!fallback) throw new Error('Could not encode image');
+    return fallback;
+  } finally {
+    for (const c of tempCanvases) {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
+}
+
+/** 将用户选中的本地图片压缩到最大边 1800px、体积 < 1 MB 的 WebP Data URL（用作无损二次裁剪的原图）。 */
 export async function compressOriginalToDataUrl(file: File): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
   try {
@@ -491,13 +559,20 @@ export async function compressOriginalToDataUrl(file: File): Promise<string> {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
     ctx.drawImage(img, 0, 0, width, height);
-    return canvasToPreferredDataUrl(canvas, 0.9);
+    const blob = await canvasToCompressedBlob(
+      canvas,
+      UPLOAD_IMAGE_TARGET_MAX_BYTES,
+      0.88
+    );
+    canvas.width = 0;
+    canvas.height = 0;
+    return blobToDataUrl(blob);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
 }
 
-/** 按指定源图像素矩形裁剪并输出最大边 1000px 的 WebP Data URL。 */
+/** 按指定源图像素矩形裁剪并输出最大边 1000px、体积 < 1 MB 的 WebP Data URL。 */
 export async function renderCroppedDataUrl(
   imageSrc: string,
   cropRect: { x: number; y: number; width: number; height: number }
@@ -528,7 +603,14 @@ export async function renderCroppedDataUrl(
     outW,
     outH
   );
-  return canvasToPreferredDataUrl(canvas, 0.9);
+  const blob = await canvasToCompressedBlob(
+    canvas,
+    UPLOAD_IMAGE_TARGET_MAX_BYTES,
+    0.9
+  );
+  canvas.width = 0;
+  canvas.height = 0;
+  return blobToDataUrl(blob);
 }
 
 /** 将 Data URL 转为上传用的 File 对象。 */

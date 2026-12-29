@@ -8,6 +8,8 @@ import {
   IconLayoutGrid,
   IconLoader2,
   IconLogout,
+  IconPhotoSearch,
+  IconPlus,
   IconUser,
   IconX,
 } from '@tabler/icons-react';
@@ -63,6 +65,7 @@ import {
   dataUrlToFile,
   resolveOriginalImageUrl,
   serializeTemplateItems,
+  newItemId,
   slotAspectRatio,
   validateImageFile,
   withEmptyItems,
@@ -74,6 +77,15 @@ import {
   matchFingerprint,
 } from '@/lib/card-identifier';
 import { IS_DEV, SITE_BASE_URL, cardImageUrl } from '@/lib/config';
+import {
+  type DetectedPageRegion,
+  MICHI_CARD_MATCH_THRESHOLD,
+  canvasRegionToFile,
+  cropRegionToCanvas,
+  detectMichiGridDimensions,
+  detectMichiPageRegions,
+} from '@/lib/michi-page-detect';
+import { loadSavedSliceParams } from '@/lib/page-grid-slice';
 import {
   CARD_LOCALES,
   CARD_LOCALE_META,
@@ -117,6 +129,54 @@ interface LastPlacedSlot {
 const SELECTION_STORAGE_KEY = 'pci_last_target_v1';
 const ACCOUNT_CACHE_KEY = 'pci_account_cache_v1';
 const PENDING_SCAN_RESULT_KEY = 'pci_pending_scan_result_v1';
+
+const RANDOM_DEFAULT_TITLES = [
+  '151 Master Set',
+  'Prismatic Evolutions Master Set',
+  'Evolving Skies Master Set',
+  'Crown Zenith Master Set',
+  'Paldean Fates Master Set',
+  'Surging Sparks Master Set',
+  'Twilight Masquerade Master Set',
+  'Obsidian Flames Master Set',
+  'Destined Rivals Master Set',
+  'Journey Together Master Set',
+  'Lost Origin Master Set',
+  'Silver Tempest Master Set',
+  'Base Set Master Set',
+  'Shining Fates Master Set',
+  'Pikachu',
+  'Eevee',
+  'Umbreon',
+  'Charizard',
+  'Gengar',
+  'Mew',
+  'Rayquaza',
+  'Sylveon',
+  'Espeon',
+  'Mimikyu',
+  'Snorlax',
+  'Lugia',
+  'Gardevoir',
+  'Lucario',
+  'Wooloo',
+  'Psyduck',
+  'Dragonite',
+  'Bulbasaur',
+  'Charmander',
+  'Squirtle',
+  'Togepi',
+  'Mudkip',
+  'Rowlet',
+] as const;
+
+function resolveDefaultTitle(raw?: string): string {
+  const trimmed = raw?.trim();
+  if (trimmed) return trimmed;
+  return RANDOM_DEFAULT_TITLES[
+    Math.floor(Math.random() * RANDOM_DEFAULT_TITLES.length)
+  ]!;
+}
 
 /** 按阅读顺序（从上到下、从左到右）查找下一个空卡槽；若传入 afterPos 则优先找其后的空槽，否则回绕到首个空槽。 */
 function findNextEmptySlot(
@@ -368,16 +428,28 @@ export default function App() {
 
   const isTemplateWorkbench = Boolean(authData && targetMode === 'template');
 
+  const skipNextDraftFetchIdRef = useRef<string | null>(null);
+  const pendingAutoCreateDraftRef = useRef<{ title?: string } | null>(null);
+  const [artSearchTargetItemId, setArtSearchTargetItemId] = useState<
+    string | null
+  >(null);
+  const artSearchTargetItemIdRef = useRef<string | null>(null);
+  artSearchTargetItemIdRef.current = artSearchTargetItemId;
+
   // 供异步识卡回调读取最新模板上下文，避免闭包陈旧值
   const templateContextRef = useRef({
     isTemplateWorkbench,
     selectedDraft,
     targetSlotId,
+    isPro: Boolean(authData?.isPro),
+    newTemplateGrid,
   });
   templateContextRef.current = {
     isTemplateWorkbench,
     selectedDraft,
     targetSlotId,
+    isPro: Boolean(authData?.isPro),
+    newTemplateGrid,
   };
 
   // 读取 Chrome 实际绑定的快捷键（自动适配系统符号及用户在 chrome://extensions/shortcuts 里的自定义键位）
@@ -774,11 +846,65 @@ export default function App() {
         isTemplateWorkbench: inTemplate,
         selectedDraft: curDraft,
         targetSlotId: curTargetId,
+        newTemplateGrid: gridOpt,
       } = templateContextRef.current;
 
-      if (!inTemplate || !curDraft || !resolved[0]) return;
+      if (!inTemplate || !resolved[0]) return;
 
       if (reason === 'scan') {
+        let targetDraft = curDraft;
+        if (!targetDraft) {
+          try {
+            const sourceUrl = await getActiveTabSourceUrl();
+            const title = resolveDefaultTitle();
+            const createdRes = await createTemplateDraftWithCards({
+              title,
+              cols: gridOpt.cols,
+              rows: gridOpt.rows,
+              cards: [],
+              sourceUrl,
+            });
+            const nextDraft: RemoteTemplateDraft = {
+              id: createdRes.id,
+              title,
+              cols: gridOpt.cols,
+              rows: gridOpt.rows,
+              cardCount: createdRes.cardCount,
+              emptySlots: gridOpt.cols * gridOpt.rows,
+              editUrl: createdRes.editUrl,
+              updatedAt: new Date().toISOString(),
+            };
+            const emptyGrid = withEmptyItems([], {
+              cols: gridOpt.cols,
+              rows: gridOpt.rows,
+            });
+            createdDraftSimilarityRef.current = {
+              id: createdRes.id,
+              match: createdRes.similarityMatch ?? null,
+            };
+            skipNextDraftFetchIdRef.current = createdRes.id;
+            templateContextRef.current.selectedDraft = nextDraft;
+            draftItemsRef.current = emptyGrid;
+            setDraftItems(emptyGrid);
+            setDrafts((prev) => [
+              nextDraft,
+              ...prev.filter((d) => d.id !== nextDraft.id),
+            ]);
+            setSelectedTemplateId(nextDraft.id);
+            targetDraft = nextDraft;
+          } catch (err) {
+            if (err instanceof ApiRequestError && err.status === 401) {
+              setAuthData(null);
+              setDrafts([]);
+            }
+            setActionError(
+              err instanceof Error
+                ? err.message
+                : 'Failed to create template draft'
+            );
+            return;
+          }
+        }
         const requested = pendingScanSlotRef.current;
         pendingScanSlotRef.current = null;
         const currentItems = draftItemsRef.current;
@@ -801,13 +927,14 @@ export default function App() {
           return;
         }
         await placeMatchIntoTemplateSlot(
-          curDraft,
+          targetDraft,
           targetSlot,
           resolved[0],
           targetLocale,
           { isHotSwap: false }
         );
       } else if (reason === 'locale') {
+        if (!curDraft) return;
         const activePlaced = lastPlacedSlotRef.current;
         if (!activePlaced || activePlaced.templateId !== curDraft.id) return;
         const currentItems = draftItemsRef.current;
@@ -836,6 +963,258 @@ export default function App() {
     [placeMatchIntoTemplateSlot]
   );
 
+  /** 模板模式下：整页截图后纯本地检测 Michi 合并格与缝隙，高置信度 1×1 格识别为宝可梦卡，其余格与合并格在 Pro 下裁图上传并保存布局。 */
+  const runDirectTemplatePageScan = useCallback(
+    async (
+      canvas: HTMLCanvasElement,
+      draft: RemoteTemplateDraft,
+      targetLocale: CardLocale,
+      opts?: { created?: boolean }
+    ) => {
+      setFillingPage(true);
+      setScanError(null);
+      setActionError(null);
+      setTemplateResult(null);
+      setMatches([]);
+      setLastPlacedSlot(null);
+      try {
+        const sliceParams = loadSavedSliceParams();
+        const index = await loadFingerprintIndex(targetLocale);
+
+        if (templateContextRef.current.selectedDraft?.id !== draft.id) {
+          return;
+        }
+
+        // 先加载指纹索引，再在合并检测前执行 1×1 卡牌优先守卫：
+        // - 高置信度（>= 阈值）的单格强制锁定为 1×1，绝不参与合并；
+        // - 同时缓存每格的 top-1 匹配结果，最终凡是 1×1 的格子一律按匹配卡牌填入，不上传截图。
+        const topMatchByCell = new Map<string, DisplayMatch>();
+        const regions = detectMichiPageRegions(
+          canvas,
+          draft.cols,
+          draft.rows,
+          sliceParams,
+          (x, y, rect) => {
+            const sub = cropRegionToCanvas(canvas, rect);
+            try {
+              const fp = extractFingerprintFromSource(sub);
+              const top = matchFingerprint(fp, index.vectors, index.ids, 1)[0];
+              const meta = top
+                ? index.cardsById.get(top.externalId)
+                : undefined;
+              if (top && meta) {
+                topMatchByCell.set(`${x}:${y}`, {
+                  externalId: top.externalId,
+                  score: top.score,
+                  meta,
+                });
+                return top.score >= MICHI_CARD_MATCH_THRESHOLD;
+              }
+              return false;
+            } finally {
+              sub.width = 0;
+              sub.height = 0;
+            }
+          }
+        );
+
+        type ClassifiedRegion =
+          | { kind: 'artwork'; region: DetectedPageRegion }
+          | { kind: 'card'; region: DetectedPageRegion; match: DisplayMatch };
+
+        const classified: ClassifiedRegion[] = [];
+        for (const region of regions) {
+          if (region.w > 1 || region.h > 1) {
+            classified.push({ kind: 'artwork', region });
+            continue;
+          }
+          const hit = topMatchByCell.get(`${region.x}:${region.y}`);
+          if (hit) {
+            classified.push({ kind: 'card', region, match: hit });
+          }
+        }
+
+        const isPro = templateContextRef.current.isPro;
+        const hasMerged = regions.some((r) => r.w > 1 || r.h > 1);
+        const artworkItems = classified.filter(
+          (c): c is { kind: 'artwork'; region: DetectedPageRegion } =>
+            c.kind === 'artwork'
+        );
+        const cardItems = classified.filter(
+          (
+            c
+          ): c is {
+            kind: 'card';
+            region: DetectedPageRegion;
+            match: DisplayMatch;
+          } => c.kind === 'card'
+        );
+
+        if (cardItems.length === 0 && artworkItems.length === 0) {
+          setScanError('No matching cards found on the scanned page.');
+          return;
+        }
+
+        // Pro 用户：并发 2 裁剪并上传所有合并格 / 低置信度自定义插画格
+        const uploadedCards = new Map<
+          string,
+          NonNullable<TemplateGridItem['card']>
+        >();
+        let uploadFailedCount = 0;
+        if (isPro && artworkItems.length > 0) {
+          let cursor = 0;
+          const uploadWorker = async () => {
+            while (cursor < artworkItems.length) {
+              const idx = cursor++;
+              const item = artworkItems[idx]!;
+              const { region } = item;
+              const sub = cropRegionToCanvas(canvas, region.cropRect);
+              try {
+                const file = await canvasRegionToFile(
+                  sub,
+                  `michi-${region.x}-${region.y}`,
+                  1000,
+                  0.9
+                );
+                const uploaded = await uploadTemplateSlotImage({
+                  file,
+                  name: 'Custom art',
+                });
+                uploadedCards.set(
+                  `${region.x}:${region.y}:${region.w}:${region.h}`,
+                  uploaded.card
+                );
+              } catch {
+                uploadFailedCount += 1;
+              } finally {
+                sub.width = 0;
+                sub.height = 0;
+              }
+            }
+          };
+          await Promise.all(
+            Array.from({ length: Math.min(2, artworkItems.length) }, () =>
+              uploadWorker()
+            )
+          );
+        }
+
+        if (templateContextRef.current.selectedDraft?.id !== draft.id) {
+          return;
+        }
+
+        // Pro 用户：若存在合并格或已上传的自定义图，先持久化完整 w×h 布局与自定义 cardId，再逐格落位 1×1 宝可梦卡
+        if (isPro && (hasMerged || uploadedCards.size > 0)) {
+          const layoutItems: TemplateGridItem[] = regions.map((r) => {
+            const key = `${r.x}:${r.y}:${r.w}:${r.h}`;
+            const uploaded = uploadedCards.get(key);
+            const existing = draftItemsRef.current.find(
+              (it) =>
+                it.x === r.x && it.y === r.y && it.w === r.w && it.h === r.h
+            );
+            return {
+              i: existing?.i ?? newItemId(),
+              x: r.x,
+              y: r.y,
+              w: r.w,
+              h: r.h,
+              ...(uploaded ? { card: uploaded } : {}),
+            };
+          });
+          draftItemsRef.current = layoutItems;
+          setDraftItems(layoutItems);
+
+          await enqueueDraftMutation(async () => {
+            const res = await saveTemplateDraftItems({
+              templateId: draft.id,
+              items: serializeTemplateItems(layoutItems),
+            });
+            if (templateContextRef.current.selectedDraft?.id !== draft.id) {
+              return;
+            }
+            const persisted = withEmptyItems(res.items, {
+              cols: draft.cols,
+              rows: draft.rows,
+            });
+            draftItemsRef.current = persisted;
+            setDraftItems(persisted);
+            if (res.similarityMatch !== undefined) {
+              setSimilarityMatch(res.similarityMatch);
+            }
+            setDrafts((prev) =>
+              prev.map((d) =>
+                d.id === res.id
+                  ? {
+                      ...d,
+                      cardCount: res.cardCount,
+                      emptySlots: res.emptySlots,
+                      updatedAt: res.updatedAt,
+                    }
+                  : d
+              )
+            );
+          });
+        }
+
+        // 逐格将 1×1 匹配卡乐观落位到 Grid，服务端由 enqueueDraftMutation 严格串行排队将 externalId 解析为真实 cardId
+        const placements: Promise<void>[] = [];
+        for (const item of cardItems) {
+          if (templateContextRef.current.selectedDraft?.id !== draft.id) break;
+          const targetSlot = draftItemsRef.current.find(
+            (it) => it.x === item.region.x && it.y === item.region.y
+          );
+          if (!targetSlot) continue;
+          placements.push(
+            placeMatchIntoTemplateSlot(
+              draft,
+              targetSlot,
+              item.match,
+              targetLocale,
+              { isHotSwap: false }
+            )
+          );
+        }
+        await Promise.all(placements);
+
+        if (templateContextRef.current.selectedDraft?.id !== draft.id) {
+          return;
+        }
+        setLastPlacedSlot(null);
+
+        if (!isPro && (hasMerged || artworkItems.length > 0)) {
+          setActionError(
+            cardItems.length > 0
+              ? 'Merged slots & custom artwork require Pro. Matched Pokémon cards were placed.'
+              : 'Merged slots & custom artwork require Pro. Upgrade on BinderPage to unlock.'
+          );
+        } else if (uploadFailedCount > 0) {
+          setActionError(
+            `${uploadFailedCount} custom artwork slot${uploadFailedCount > 1 ? 's' : ''} failed to upload.`
+          );
+        }
+
+        setTemplateResult({
+          id: draft.id,
+          status: 'draft',
+          created: opts?.created,
+          cardCount: draftItemsRef.current.filter((it) => Boolean(it.card))
+            .length,
+          skippedCount: 0,
+          editUrl: draft.editUrl,
+        });
+      } catch (err) {
+        setScanError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to scan page into template grid'
+        );
+      } finally {
+        setFillingPage(false);
+      }
+    },
+    [enqueueDraftMutation, placeMatchIntoTemplateSlot]
+  );
+
   const processScanPayload = useCallback(
     async (payload: CapturedCropPayload) => {
       setScanning(false);
@@ -843,6 +1222,100 @@ export default function App() {
       try {
         const { canvas, previewUrl } = await cropCapturedPayload(payload);
         if (payload.mode === 'page') {
+          const pendingAutoCreate = pendingAutoCreateDraftRef.current;
+          pendingAutoCreateDraftRef.current = null;
+          const {
+            isTemplateWorkbench: inTemplate,
+            selectedDraft: curDraft,
+            newTemplateGrid: fallbackGrid,
+          } = templateContextRef.current;
+          if (inTemplate) {
+            const detected = detectMichiGridDimensions(
+              canvas,
+              TEMPLATE_GRID_OPTIONS
+            );
+            const resolvedCols =
+              detected.score >= 0.45 ? detected.cols : fallbackGrid.cols;
+            const resolvedRows =
+              detected.score >= 0.45 ? detected.rows : fallbackGrid.rows;
+
+            const curGridScore = curDraft
+              ? (detected.scoresByKey[`${curDraft.cols}x${curDraft.rows}`] ??
+                0)
+              : 0;
+            const strongGridMismatch =
+              Boolean(curDraft) &&
+              (detected.cols !== curDraft!.cols ||
+                detected.rows !== curDraft!.rows) &&
+              detected.score >= 0.65 &&
+              detected.score - curGridScore >= 0.18;
+
+            let targetDraft = curDraft;
+            let autoCreated = false;
+            if (pendingAutoCreate || !targetDraft || strongGridMismatch) {
+              setFillingPage(true);
+              try {
+                const title = resolveDefaultTitle(pendingAutoCreate?.title);
+                const createdRes = await createTemplateDraftWithCards({
+                  title,
+                  cols: resolvedCols,
+                  rows: resolvedRows,
+                  cards: [],
+                  sourceUrl: payload.sourceUrl || undefined,
+                });
+                const nextDraft: RemoteTemplateDraft = {
+                  id: createdRes.id,
+                  title,
+                  cols: resolvedCols,
+                  rows: resolvedRows,
+                  cardCount: createdRes.cardCount,
+                  emptySlots: resolvedCols * resolvedRows,
+                  editUrl: createdRes.editUrl,
+                  updatedAt: new Date().toISOString(),
+                };
+                const emptyGrid = withEmptyItems([], {
+                  cols: resolvedCols,
+                  rows: resolvedRows,
+                });
+                createdDraftSimilarityRef.current = {
+                  id: createdRes.id,
+                  match: createdRes.similarityMatch ?? null,
+                };
+                skipNextDraftFetchIdRef.current = createdRes.id;
+                templateContextRef.current.selectedDraft = nextDraft;
+                draftItemsRef.current = emptyGrid;
+                setDraftItems(emptyGrid);
+                setNewTemplateGrid({
+                  cols: resolvedCols,
+                  rows: resolvedRows,
+                  label: `${resolvedCols}×${resolvedRows}`,
+                });
+                setDrafts((prev) => [
+                  nextDraft,
+                  ...prev.filter((d) => d.id !== nextDraft.id),
+                ]);
+                setSelectedTemplateId(nextDraft.id);
+                targetDraft = nextDraft;
+                autoCreated = true;
+              } catch (err) {
+                setFillingPage(false);
+                if (err instanceof ApiRequestError && err.status === 401) {
+                  setAuthData(null);
+                  setDrafts([]);
+                }
+                setActionError(
+                  err instanceof Error
+                    ? err.message
+                    : 'Failed to create template draft'
+                );
+                return;
+              }
+            }
+            await runDirectTemplatePageScan(canvas, targetDraft, locale, {
+              created: autoCreated,
+            });
+            return;
+          }
           setPageScanSession({
             canvas,
             previewUrl,
@@ -860,7 +1333,7 @@ export default function App() {
         );
       }
     },
-    [locale, runMatchWithFingerprint]
+    [locale, runDirectTemplatePageScan, runMatchWithFingerprint]
   );
 
   // 侧边栏冷启动挂载时，主动消费可能已暂存在 session storage 的识卡结果，防止首次打开丢消息
@@ -894,10 +1367,12 @@ export default function App() {
       } else if (msg.type === 'SCAN_ERROR') {
         setScanning(false);
         pendingScanSlotRef.current = null;
+        pendingAutoCreateDraftRef.current = null;
         setScanError(msg.message);
       } else if (msg.type === 'CROP_CANCELLED') {
         setScanning(false);
         pendingScanSlotRef.current = null;
+        pendingAutoCreateDraftRef.current = null;
         if (templateContextRef.current.isTemplateWorkbench) {
           setTargetSlotId(findNextEmptySlot(draftItemsRef.current)?.i ?? null);
         } else {
@@ -925,7 +1400,7 @@ export default function App() {
   };
 
   const handleStartPageScan = () => {
-    if (submitting || draftSaving || uploadingItemId) return;
+    if (submitting || draftSaving || fillingPage || uploadingItemId) return;
     setScanError(null);
     setActionError(null);
     setScanning(true);
@@ -946,90 +1421,54 @@ export default function App() {
       }>
     ) => {
       if (filledCells.length === 0) return;
-
-      if (targetMode === 'binder') {
-        if (!selectedBinder || selectedBinder.locked) return;
-        setFillingPage(true);
-        setActionError(null);
-        setBinderResult(null);
-        try {
-          const res = await appendCardsToBinder({
-            binderId: selectedBinder.id,
-            pageIndex: resolveLastOccupiedPage(selectedBinder),
-            cards: filledCells.map((cell) => ({
-              locale: cell.locale,
-              externalId: cell.externalId,
-            })),
-          });
-          setBinderResult(res);
-          setAuthData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  items: prev.items.map((item) =>
-                    item.id === selectedBinder.id
-                      ? {
-                          ...item,
-                          cardCount:
-                            item.cardCount +
-                            (res.addedCount || filledCells.length),
-                        }
-                      : item
-                  ),
-                }
-              : prev
-          );
-          void refreshAccountData(true);
-          setPageScanSession(null);
-        } catch (err) {
-          if (err instanceof ApiRequestError && err.status === 401) {
-            setAuthData(null);
-            setDrafts([]);
-          }
-          setActionError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to add scanned page to binder'
-          );
-        } finally {
-          setFillingPage(false);
-        }
-        return;
-      }
-
-      if (!selectedDraft) return;
+      if (!selectedBinder || selectedBinder.locked) return;
       setFillingPage(true);
       setActionError(null);
+      setBinderResult(null);
       try {
-        for (const cell of filledCells) {
-          const targetSlot = draftItemsRef.current.find(
-            (it) => it.x === cell.x && it.y === cell.y
-          );
-          if (!targetSlot) continue;
-          await placeMatchIntoTemplateSlot(
-            selectedDraft,
-            targetSlot,
-            {
-              externalId: cell.externalId,
-              score: 1,
-              meta: cell.meta,
-            },
-            cell.locale,
-            { isHotSwap: false }
-          );
-        }
+        const res = await appendCardsToBinder({
+          binderId: selectedBinder.id,
+          pageIndex: resolveLastOccupiedPage(selectedBinder),
+          cards: filledCells.map((cell) => ({
+            locale: cell.locale,
+            externalId: cell.externalId,
+          })),
+        });
+        setBinderResult(res);
+        setAuthData((prev) =>
+          prev
+            ? {
+                ...prev,
+                items: prev.items.map((item) =>
+                  item.id === selectedBinder.id
+                    ? {
+                        ...item,
+                        cardCount:
+                          item.cardCount +
+                          (res.addedCount || filledCells.length),
+                      }
+                    : item
+                ),
+              }
+            : prev
+        );
+        void refreshAccountData(true);
         setPageScanSession(null);
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.status === 401) {
+          setAuthData(null);
+          setDrafts([]);
+        }
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to add scanned page to binder'
+        );
       } finally {
         setFillingPage(false);
       }
     },
-    [
-      targetMode,
-      selectedBinder,
-      selectedDraft,
-      placeMatchIntoTemplateSlot,
-      refreshAccountData,
-    ]
+    [selectedBinder, refreshAccountData]
   );
 
   const handleLocaleSwitch = (nextLocale: CardLocale) => {
@@ -1177,6 +1616,7 @@ export default function App() {
     draftSaveSeqRef.current += 1;
     setDraftSaving(false);
     setTargetSlotId(null);
+    setArtSearchTargetItemId(null);
     setLastPlacedSlot(null);
     setActionError(null);
     if (
@@ -1192,6 +1632,10 @@ export default function App() {
     pendingScanSlotRef.current = null;
     if (!authUserId || targetMode !== 'template' || !activeDraftId) {
       if (!activeDraftId) setDraftItems([]);
+      return;
+    }
+    if (skipNextDraftFetchIdRef.current === activeDraftId) {
+      skipNextDraftFetchIdRef.current = null;
       return;
     }
     void loadSelectedDraftDetail(activeDraftId);
@@ -1421,6 +1865,130 @@ export default function App() {
     [selectedDraft, authData?.isPro, handleProRequired]
   );
 
+  const handleOpenCropForWebImageUrl = useCallback(
+    async (item: TemplateGridItem, imageUrl: string) => {
+      if (!selectedDraft) return;
+      if (!authData?.isPro) {
+        handleProRequired('upload');
+        return;
+      }
+      setActionError(null);
+      setUploadingItemId(item.i);
+      try {
+        const res = await fetch(imageUrl);
+        if (!res.ok) {
+          throw new Error(`Failed to fetch image (${res.status})`);
+        }
+        let blob = await res.blob();
+        const supportedTypes = new Set([
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+        ]);
+        if (!supportedTypes.has(blob.type)) {
+          const bitmap = await createImageBitmap(blob);
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) throw new Error('Canvas 2D context unavailable');
+            ctx.drawImage(bitmap, 0, 0);
+            const converted = await new Promise<Blob | null>((resolve) =>
+              canvas.toBlob((b) => resolve(b), 'image/png')
+            );
+            if (!converted) {
+              throw new Error('Unsupported image format');
+            }
+            blob = converted;
+          } finally {
+            bitmap.close();
+          }
+        }
+        const ext =
+          blob.type === 'image/jpeg'
+            ? 'jpg'
+            : blob.type === 'image/webp'
+              ? 'webp'
+              : 'png';
+        const file = new File([blob], `artwork.${ext}`, { type: blob.type });
+        setUploadingItemId(null);
+        await handleOpenCropForFile(item, file);
+      } catch (err) {
+        setUploadingItemId(null);
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : 'Could not load image from webpage'
+        );
+      }
+    },
+    [selectedDraft, authData?.isPro, handleProRequired, handleOpenCropForFile]
+  );
+
+  const handleSearchOriginalArt = useCallback(async (item: TemplateGridItem) => {
+    const rawUrl = item.card?.image?.trim();
+    if (!rawUrl) return;
+    const resolvedUrl = rawUrl.startsWith('/')
+      ? `${SITE_BASE_URL}${rawUrl}`
+      : rawUrl;
+    setArtSearchTargetItemId(item.i);
+    setActionError(null);
+
+    const loadPngBlob = async (): Promise<Blob> => {
+      const res = await fetch(resolvedUrl);
+      if (!res.ok) throw new Error(`Failed to fetch slot image (${res.status})`);
+      const blob = await res.blob();
+      if (blob.type === 'image/png') return blob;
+      const bitmap = await createImageBitmap(blob);
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return blob;
+        ctx.drawImage(bitmap, 0, 0);
+        const converted = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/png')
+        );
+        return converted ?? blob;
+      } finally {
+        bitmap.close();
+      }
+    };
+
+    try {
+      // 在点击同步栈内立即启动剪贴板写入（传 Promise<Blob> 避免异步 fetch 后丢失用户手势权限）
+      const pngBlobPromise = loadPngBlob();
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        void navigator.clipboard
+          .write([new ClipboardItem({ 'image/png': pngBlobPromise })])
+          .catch(() => {});
+      }
+
+      const pngBlob = await pngBlobPromise;
+      const imageDataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Failed to encode slot image'));
+        reader.readAsDataURL(pngBlob);
+      });
+
+      chrome.runtime.sendMessage({
+        type: 'SEARCH_ARTWORK_ON_GOOGLE',
+        imageUrl: resolvedUrl,
+        imageDataUrl,
+        filename: 'michi-artwork.png',
+      } satisfies ExtensionMessage);
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to prepare image for Google Lens'
+      );
+    }
+  }, []);
+
   const handleRequestUpload = useCallback(
     (item: TemplateGridItem) => {
       if (!authData?.isPro) {
@@ -1507,6 +2075,9 @@ export default function App() {
             : it
         );
         setCropSession(null);
+        if (artSearchTargetItemIdRef.current === targetItem.i) {
+          setArtSearchTargetItemId(null);
+        }
         await persistDraftItems(nextItems);
       } catch (err) {
         setActionError(
@@ -1652,13 +2223,14 @@ export default function App() {
   };
 
   const handleCreateBinder = async (title: string) => {
+    const resolvedTitle = resolveDefaultTitle(title);
     setSubmitting(true);
     setActionError(null);
     setBinderResult(null);
     setTemplateResult(null);
     try {
       const res = await createBinderWithCards({
-        title,
+        title: resolvedTitle,
         cols: newBinderGrid.cols,
         rows: newBinderGrid.rows,
         cards: [],
@@ -1666,6 +2238,9 @@ export default function App() {
       setSelectedBinderId(res.binderId);
       setBinderResult(res);
       await refreshAccountData(true);
+      if (!activeMatch) {
+        handleStartScan();
+      }
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
         setAuthData(null);
@@ -1687,6 +2262,7 @@ export default function App() {
   };
 
   const handleCreateTemplate = async (title: string) => {
+    const resolvedTitle = resolveDefaultTitle(title);
     setSubmitting(true);
     setActionError(null);
     setBinderResult(null);
@@ -1695,19 +2271,46 @@ export default function App() {
     try {
       const sourceUrl = await getActiveTabSourceUrl();
       const res = await createTemplateDraftWithCards({
-        title,
+        title: resolvedTitle,
         cols: newTemplateGrid.cols,
         rows: newTemplateGrid.rows,
         cards: [],
         sourceUrl,
       });
+      const nextDraft: RemoteTemplateDraft = {
+        id: res.id,
+        title: resolvedTitle,
+        cols: newTemplateGrid.cols,
+        rows: newTemplateGrid.rows,
+        cardCount: res.cardCount,
+        emptySlots: newTemplateGrid.cols * newTemplateGrid.rows,
+        editUrl: res.editUrl,
+        updatedAt: new Date().toISOString(),
+      };
+      const emptyGrid = withEmptyItems([], {
+        cols: newTemplateGrid.cols,
+        rows: newTemplateGrid.rows,
+      });
       createdDraftSimilarityRef.current = {
         id: res.id,
         match: res.similarityMatch ?? null,
       };
+      skipNextDraftFetchIdRef.current = res.id;
+      templateContextRef.current.selectedDraft = nextDraft;
+      draftItemsRef.current = emptyGrid;
+      setDraftItems(emptyGrid);
+      setDrafts((prev) => [
+        nextDraft,
+        ...prev.filter((d) => d.id !== nextDraft.id),
+      ]);
       setSelectedTemplateId(res.id);
       setTemplateResult({ ...res, created: true });
-      await refreshAccountData(true);
+      void refreshAccountData(true);
+      setScanning(true);
+      chrome.runtime.sendMessage({
+        type: 'START_SCAN',
+        mode: 'page',
+      } satisfies ExtensionMessage);
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
         setAuthData(null);
@@ -1808,6 +2411,7 @@ export default function App() {
         if (
           submitting ||
           draftSaving ||
+          fillingPage ||
           scanning ||
           matching ||
           !selectedDraft
@@ -2100,20 +2704,44 @@ export default function App() {
                 </TabsList>
               </Tabs>
 
-              <SearchableSelect
-                options={templateOptions}
-                value={selectedTemplateId}
-                placeholder="Select or create draft"
-                searchPlaceholder="Search template drafts…"
-                emptyHint="No drafts yet — type a name to create"
-                createLabel={(q) => `Create "${q}" (${newTemplateGrid.label})`}
-                renderCreateExtra={() =>
-                  renderGridPicker(newTemplateGrid, setNewTemplateGrid, false)
-                }
-                busy={submitting}
-                onSelect={handleSelectTemplate}
-                onCreate={handleCreateTemplate}
-              />
+              <div className="flex items-center gap-1.5">
+                <div className="min-w-0 flex-1">
+                  <SearchableSelect
+                    options={templateOptions}
+                    value={selectedTemplateId}
+                    placeholder="Select or create draft"
+                    searchPlaceholder="Search or enter title (optional)…"
+                    emptyHint="Click below to create with a random name"
+                    createLabel={(q) => `Create "${q}" (${newTemplateGrid.label})`}
+                    emptyCreateLabel={`New Draft (${newTemplateGrid.label})`}
+                    renderCreateExtra={() =>
+                      renderGridPicker(newTemplateGrid, setNewTemplateGrid, false)
+                    }
+                    busy={submitting}
+                    onSelect={handleSelectTemplate}
+                    onCreate={handleCreateTemplate}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  disabled={
+                    submitting ||
+                    draftSaving ||
+                    fillingPage ||
+                    Boolean(uploadingItemId)
+                  }
+                  onClick={() => {
+                    pendingAutoCreateDraftRef.current = {};
+                    handleStartPageScan();
+                  }}
+                  title="New draft & scan page (auto-detects grid size)"
+                  className="shrink-0"
+                >
+                  <IconPlus className="size-4" />
+                </Button>
+              </div>
             </section>
 
             {/* 扫描工具栏：与 Binder 模式统一，同时提供单卡 Scan Card 和整页 Page */}
@@ -2122,7 +2750,12 @@ export default function App() {
                 <Button
                   type="button"
                   size="default"
-                  disabled={submitting || draftSaving || Boolean(uploadingItemId)}
+                  disabled={
+                    submitting ||
+                    draftSaving ||
+                    fillingPage ||
+                    Boolean(uploadingItemId)
+                  }
                   onClick={() => {
                     if (selectedDraft) {
                       handleScanNextTemplateSlot();
@@ -2150,16 +2783,25 @@ export default function App() {
                   size="default"
                   disabled={
                     scanning ||
+                    fillingPage ||
                     submitting ||
                     draftSaving ||
                     Boolean(uploadingItemId)
                   }
                   onClick={handleStartPageScan}
-                  title="Scan a full binder page image"
+                  title={
+                    selectedDraft
+                      ? 'Scan a full binder page (auto-detects merged Michi art)'
+                      : 'Scan a full binder page and create a new Michi draft'
+                  }
                   className="shrink-0"
                 >
-                  <IconLayoutGrid className="size-4" />
-                  <span>Page</span>
+                  {fillingPage ? (
+                    <IconLoader2 className="size-4 animate-spin" />
+                  ) : (
+                    <IconLayoutGrid className="size-4" />
+                  )}
+                  <span>{fillingPage ? 'Filling…' : 'Page'}</span>
                 </Button>
                 <ShortcutKeycaps
                   shortcut={scanShortcut}
@@ -2232,6 +2874,40 @@ export default function App() {
                 </div>
               )}
 
+              {selectedDraft && artSearchTargetItemId && (
+                <div
+                  className="flex items-start justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-primary"
+                  role="status"
+                >
+                  <div className="flex min-w-0 items-start gap-2">
+                    <IconPhotoSearch
+                      className="mt-0.5 size-4 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 leading-snug">
+                      <span className="font-medium">
+                        Replacing slot #
+                        {slotDisplayNumber(draftItems, artSearchTargetItemId) ??
+                          ''}
+                        :{' '}
+                      </span>
+                      <span className="text-foreground/80">
+                        Copy the original image, then press{' '}
+                        {isMac ? '⌘V' : 'Ctrl+V'} (or drag it onto the slot).
+                      </span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Cancel artwork search"
+                    onClick={() => setArtSearchTargetItemId(null)}
+                    className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded transition-colors hover:bg-primary/15"
+                  >
+                    <IconX className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               {selectedDraft ? (
                 <TemplateGridEditor
                   layout={{
@@ -2240,10 +2916,11 @@ export default function App() {
                   }}
                   items={draftItems}
                   loading={draftLoading}
-                  saving={draftSaving}
-                  disabled={submitting}
+                  saving={draftSaving || fillingPage}
+                  disabled={submitting || fillingPage}
                   scanning={scanning}
                   uploadingItemId={uploadingItemId}
+                  searchingArtItemId={artSearchTargetItemId}
                   editUrl={selectedDraft.editUrl}
                   isPro={authData!.isPro}
                   targetSlotId={targetSlotId}
@@ -2258,6 +2935,12 @@ export default function App() {
                   onRequestUpload={handleRequestUpload}
                   onDropImageFile={(item, file) =>
                     void handleOpenCropForFile(item, file)
+                  }
+                  onDropImageUrl={(item, url) =>
+                    void handleOpenCropForWebImageUrl(item, url)
+                  }
+                  onSearchOriginalArt={(item) =>
+                    void handleSearchOriginalArt(item)
                   }
                   onRequestCrop={handleRequestCrop}
                   onClearSlot={handleClearSlot}
@@ -2357,24 +3040,40 @@ export default function App() {
                 </TabsList>
               </Tabs>
 
-              <SearchableSelect
-                options={binderOptions}
-                value={selectedBinderId}
-                placeholder="Select or create binder"
-                searchPlaceholder="Search binders…"
-                emptyHint="No binders yet — type a name to create"
-                createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
-                renderCreateExtra={() =>
-                  renderGridPicker(
-                    newBinderGrid,
-                    setNewBinderGrid,
-                    !authData.isPro
-                  )
-                }
-                busy={submitting}
-                onSelect={handleSelectBinder}
-                onCreate={handleCreateBinder}
-              />
+              <div className="flex items-center gap-1.5">
+                <div className="min-w-0 flex-1">
+                  <SearchableSelect
+                    options={binderOptions}
+                    value={selectedBinderId}
+                    placeholder="Select or create binder"
+                    searchPlaceholder="Search or enter title (optional)…"
+                    emptyHint="Click below to create with a random name"
+                    createLabel={(q) => `Create "${q}" (${newBinderGrid.label})`}
+                    emptyCreateLabel={`New Binder (${newBinderGrid.label})`}
+                    renderCreateExtra={() =>
+                      renderGridPicker(
+                        newBinderGrid,
+                        setNewBinderGrid,
+                        !authData.isPro
+                      )
+                    }
+                    busy={submitting}
+                    onSelect={handleSelectBinder}
+                    onCreate={handleCreateBinder}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  disabled={submitting || fillingPage}
+                  onClick={() => void handleCreateBinder('')}
+                  title={`New ${newBinderGrid.label} binder & scan`}
+                  className="shrink-0"
+                >
+                  <IconPlus className="size-4" />
+                </Button>
+              </div>
             </section>
 
             {/* 扫描工具栏：同时提供单卡 Scan Card 和整页 Page */}
@@ -2862,29 +3561,17 @@ export default function App() {
         onConfirm={handleCropConfirm}
       />
 
-      {/* 整页卡册截图切分与批量识卡弹窗 */}
+      {/* 整页卡册截图切分与批量识卡弹窗（仅用于 Binder 与未登录态；Template 模式已直填 Grid） */}
       <PageGridScanDialog
-        open={Boolean(pageScanSession)}
+        open={Boolean(pageScanSession) && !isTemplateWorkbench}
         canvas={pageScanSession?.canvas ?? null}
         previewUrl={pageScanSession?.previewUrl ?? null}
-        cols={
-          isTemplateWorkbench
-            ? (selectedDraft?.cols ?? 3)
-            : (selectedBinder?.layout.cols ?? 3)
-        }
-        rows={
-          isTemplateWorkbench
-            ? (selectedDraft?.rows ?? 3)
-            : (selectedBinder?.layout.rows ?? 3)
-        }
+        cols={selectedBinder?.layout.cols ?? 3}
+        rows={selectedBinder?.layout.rows ?? 3}
         locale={locale}
         filling={fillingPage}
-        targetKind={targetMode}
-        canFill={
-          isTemplateWorkbench
-            ? Boolean(selectedDraft)
-            : Boolean(authData && selectedBinder && !selectedBinder.locked)
-        }
+        targetKind="binder"
+        canFill={Boolean(authData && selectedBinder && !selectedBinder.locked)}
         onLocaleChange={(next) => setLocale(next)}
         onCancel={() => {
           if (!fillingPage) setPageScanSession(null);

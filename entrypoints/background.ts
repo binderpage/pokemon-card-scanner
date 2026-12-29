@@ -247,6 +247,131 @@ async function openLoginPopup() {
   }
 }
 
+function waitForTabComplete(tabId: number, timeoutMs = 15000): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    };
+    const onUpdated = (
+      updatedId: number,
+      info: { status?: string }
+    ) => {
+      if (updatedId === tabId && info.status === 'complete') done();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    void chrome.tabs.get(tabId).then((t) => {
+      if (t.status === 'complete') done();
+    }).catch(done);
+  });
+}
+
+/**
+ * 打开 Google Images 并自动点开 Google Lens 面板、在 MAIN world 以粘贴/文件注入方式直接开始搜图：
+ * - 不再使用 url 传参（无论本地 dev 还是线上图，都统一走图片粘贴/上传流程）；
+ * - 同时侧边栏已把 PNG 写入系统剪贴板，若页面 DOM 变动也可直接按 ⌘V / Ctrl+V 立即搜索。
+ */
+async function openGoogleLensSearch(input: {
+  imageUrl: string;
+  imageDataUrl?: string;
+  filename?: string;
+}): Promise<void> {
+  const tab = await chrome.tabs.create({
+    url: 'https://www.google.com/imghp?hl=en',
+    active: true,
+  });
+  if (!tab.id || !input.imageDataUrl) return;
+  await waitForTabComplete(tab.id);
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: 'MAIN',
+      func: async (dataUrl: string, filename: string) => {
+        const res = await fetch(dataUrl);
+        const blob = await res.blob();
+        const file = new File([blob], filename, {
+          type: blob.type || 'image/png',
+        });
+
+        const buildTransfer = () => {
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          return dt;
+        };
+
+        const findFileInput = () =>
+          document.querySelector<HTMLInputElement>(
+            'input[type="file"][name="encoded_image"], input[type="file"]'
+          );
+
+        const findLensButton = () =>
+          document.querySelector<HTMLElement>(
+            'div[role="button"][data-base-lens-url], [data-base-lens-url], div.nDcEnd, [aria-label*="Search by image"], [aria-label*="按图搜索"]'
+          );
+
+        // 1. 先点开 Google Images 搜索框里的 Lens 相机按钮，打开上传/粘贴面板
+        if (!findFileInput()) {
+          for (let i = 0; i < 20; i++) {
+            const btn = findLensButton();
+            if (btn) {
+              btn.click();
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+
+        // 2. 等待上传面板就绪（出现 file input）
+        let fileInput = findFileInput();
+        for (let i = 0; i < 30 && !fileInput; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          fileInput = findFileInput();
+        }
+
+        // 3. 在 MAIN world 派发真实 paste 事件（与 ⌘V 相同路径）
+        const pasteEvent = new ClipboardEvent('paste', {
+          clipboardData: buildTransfer(),
+          bubbles: true,
+          cancelable: true,
+        });
+        (document.activeElement || document).dispatchEvent(pasteEvent);
+        document.dispatchEvent(
+          new ClipboardEvent('paste', {
+            clipboardData: buildTransfer(),
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        window.dispatchEvent(
+          new ClipboardEvent('paste', {
+            clipboardData: buildTransfer(),
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+
+        // 4. 若 400ms 后页面尚未开始上传/跳转，直接填充 Lens 面板的 file input 并触发 change
+        await new Promise((r) => setTimeout(r, 400));
+        const inputNow = findFileInput();
+        if (inputNow) {
+          inputNow.files = buildTransfer().files;
+          inputNow.dispatchEvent(new Event('input', { bubbles: true }));
+          inputNow.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      },
+      args: [input.imageDataUrl, input.filename || 'michi-artwork.png'],
+    });
+  } catch {
+    // 注入失败时用户可直接按 ⌘V / Ctrl+V（侧边栏已将图片写入剪贴板）
+  }
+}
+
 function applyDevBadge() {
   if (!IS_DEV) return;
   void chrome.action.setBadgeText({ text: 'DEV' });
@@ -271,7 +396,8 @@ export default defineBackground(() => {
   });
 
   chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.windowId) return;
+    if (!tab?.windowId) return;
+    if (info.menuItemId !== CONTEXT_MENU_ID) return;
     // sidePanel.open 必须在用户手势同步栈内调用，不能先 await 其他异步 API
     void chrome.sidePanel?.open({ windowId: tab.windowId }).catch(() => {});
     void startScanOnActiveTab(tab);
@@ -342,6 +468,12 @@ export default defineBackground(() => {
 
       if (message.type === 'OPEN_LOGIN_POPUP') {
         void openLoginPopup();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === 'SEARCH_ARTWORK_ON_GOOGLE') {
+        void openGoogleLensSearch(message);
         sendResponse({ ok: true });
         return false;
       }

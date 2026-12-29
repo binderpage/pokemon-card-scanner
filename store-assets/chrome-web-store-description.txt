@@ -1,0 +1,38 @@
+Identify any Pokémon TCG card — or an entire binder page — on any webpage in milliseconds. Free, open source, and 100% private in your browser.
+
+Spotted an unfamiliar card or a full 3×3 binder spread on Reddit, eBay, Mercari, X, Pinterest, or a deck guide? Click a card, drag a crop box, or scan the whole binder page at once, and Pokemon Card Scanner instantly identifies the exact prints right inside Chrome’s native Side Panel — without leaving your tab or uploading screenshots to any server.
+
+KEY FEATURES
+
+• Single Card & Full Binder Page Scanning
+Click or drag over a single card, or use Page Scan to auto-slice an entire binder page photo (2×2 up to 6×6) and batch-identify every card on the page at once.
+
+• ~7 ms Local Recognition (100% On-Device)
+Runs completely inside your browser using a compact visual fingerprint index cached in IndexedDB. No screenshots, page contents, or browsing history are ever uploaded during scanning.
+
+• 5 Pokémon TCG Languages
+Switch seamlessly between English (EN), Japanese (JA), French (FR), Korean (KO), and Chinese (ZH) directly inside the Side Panel.
+
+• Exact Print Verification & Top 5 Matches
+View the card name, set name, card number, rarity badge, one-click copyable card ID, and ranked alternate matches to confirm the exact printing.
+
+• Three Fast Ways to Scan
+Trigger a scan anytime via the toolbar icon, keyboard shortcut Alt+Shift+A (⌥+⇧+A on Mac), or by right-clicking any page or image and selecting "Scan Pokemon Card".
+
+• Interactive Binder & Template Grid Editor (Optional BinderPage Sync)
+No account is required to scan. Sign in with your BinderPage account to save cards into your Binders or edit Template drafts right inside the Side Panel — click any empty slot to scan directly into it, press Enter to Add & Scan Next, drag slots to swap positions, or (with Pro) merge slots and upload, paste (Cmd/Ctrl+V), and crop custom slot artwork.
+
+HOW TO USE
+
+1. Pin Pokemon Card Scanner to your Chrome toolbar (or remember Alt+Shift+A / ⌥+⇧+A).
+2. Open any webpage with Pokémon TCG cards and start a scan via the toolbar icon, shortcut, or right-click menu ("Scan Pokemon Card").
+3. Click a card, drag a box, or run Page Scan to see instant matches in the Side Panel — copy the card ID, or save straight to your BinderPage Binder or Template.
+
+PRIVACY & PERMISSIONS
+
+Every card and page scan runs locally in your browser memory, and nothing runs in the background while you browse. Zero screenshot uploads during scanning, zero analytics, and zero third-party ad trackers. (If you sign in to BinderPage, only the cards or custom slot images you explicitly choose to save are synced to your account.)
+
+• activeTab & scripting — Displays the click/drag selection overlay on the active tab only when you trigger a scan, and crops the selected region locally.
+• sidePanel — Shows match results, alternate candidates, and the optional BinderPage Binder & Template editor alongside the webpage.
+• contextMenus — Adds "Scan Pokemon Card" to your right-click menu.
+• storage — Saves your preferred language, grid alignment settings, and lightweight local extension state.

@@ -23,6 +23,8 @@ interface SearchableSelectProps {
   placeholder: string;
   searchPlaceholder: string;
   createLabel?: (query: string) => string;
+  emptyCreateLabel?: string;
+  allowEmptyCreate?: boolean;
   renderCreateExtra?: () => ReactNode;
   emptyHint?: string;
   disabled?: boolean;
@@ -32,7 +34,7 @@ interface SearchableSelectProps {
 }
 
 /**
- * 带搜索、角标（如 n×m 网格）与「无结果时直接新建」能力的下拉选择器。
+ * 带搜索、角标（如 n×m 网格）与「一键新建（标题可选）」能力的下拉选择器。
  */
 export function SearchableSelect({
   options,
@@ -40,6 +42,8 @@ export function SearchableSelect({
   placeholder,
   searchPlaceholder,
   createLabel,
+  emptyCreateLabel = 'New',
+  allowEmptyCreate = true,
   renderCreateExtra,
   emptyHint = 'Type a name to create one',
   disabled = false,
@@ -78,12 +82,20 @@ export function SearchableSelect({
     void onSelect(optValue);
   };
 
+  const canCreate = Boolean(trimmed || allowEmptyCreate);
+
   const handleCreate = () => {
-    if (!trimmed || busy) return;
+    if (!canCreate || busy) return;
     setOpen(false);
     setQuery('');
     void onCreate(trimmed);
   };
+
+  const resolvedCreateText = trimmed
+    ? createLabel
+      ? createLabel(trimmed)
+      : `Create "${trimmed}"`
+    : emptyCreateLabel;
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={handleOpenChange}>
@@ -136,7 +148,7 @@ export function SearchableSelect({
                     e.preventDefault();
                     if (filtered.length === 1 && !filtered[0]?.disabled) {
                       handlePick(filtered[0]!.value);
-                    } else if (filtered.length === 0 && trimmed) {
+                    } else if (filtered.length === 0 && canCreate) {
                       handleCreate();
                     }
                   }
@@ -146,10 +158,10 @@ export function SearchableSelect({
               />
             </div>
 
-            {/* 匹配结果 / 新建入口 */}
-            <div className="max-h-80 overflow-y-auto p-1">
-              {filtered.length > 0 ? (
-                filtered.map((opt) => {
+            {/* 已有列表 */}
+            {filtered.length > 0 ? (
+              <div className="max-h-48 overflow-y-auto p-1">
+                {filtered.map((opt) => {
                   const isSelected = opt.value === value;
                   return (
                     <button
@@ -176,27 +188,33 @@ export function SearchableSelect({
                       )}
                     </button>
                   );
-                })
-              ) : trimmed ? (
-                <div className="space-y-2 p-1">
-                  {renderCreateExtra?.()}
-                  <button
-                    type="button"
-                    onClick={handleCreate}
-                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-brand px-3 py-1.5 text-xs font-medium text-brand-foreground transition-colors hover:bg-brand/90"
-                  >
-                    <IconPlus className="size-3.5 shrink-0" />
-                    <span className="truncate">
-                      {createLabel ? createLabel(trimmed) : `Create "${trimmed}"`}
-                    </span>
-                  </button>
-                </div>
-              ) : (
-                <p className="px-2 py-2.5 text-center text-xs text-muted-foreground">
-                  {emptyHint}
-                </p>
-              )}
-            </div>
+                })}
+              </div>
+            ) : !canCreate ? (
+              <p className="px-2 py-2.5 text-center text-xs text-muted-foreground">
+                {emptyHint}
+              </p>
+            ) : null}
+
+            {/* 一键新建区（标题可留空，支持直接点按钮创建） */}
+            {canCreate && (
+              <div
+                className={cn(
+                  'space-y-2 p-2',
+                  filtered.length > 0 && 'border-t border-border bg-muted/20'
+                )}
+              >
+                {renderCreateExtra?.()}
+                <button
+                  type="button"
+                  onClick={handleCreate}
+                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-brand px-3 py-1.5 text-xs font-medium text-brand-foreground transition-colors hover:bg-brand/90"
+                >
+                  <IconPlus className="size-3.5 shrink-0" />
+                  <span className="truncate">{resolvedCreateText}</span>
+                </button>
+              </div>
+            )}
           </PopoverPrimitive.Popup>
         </PopoverPrimitive.Positioner>
       </PopoverPrimitive.Portal>

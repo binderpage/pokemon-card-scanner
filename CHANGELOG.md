@@ -4,6 +4,17 @@ All notable changes to **Pokemon Card Scanner** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-28
+
+### Added
+- **Local Michi Method Full-Page Detection**: Automatically detect `4×3` vs `3×3` binder grids and merged artwork blocks locally (`michi-page-detect`), enforcing `1×1` card matching on standard slots.
+- **Reverse Image Search for Merged Slots**: Launch Google Images visual search directly from merged Michi slots using clipboard/file-input injection to locate original high-resolution artwork, then paste (`Cmd/Ctrl+V`) directly back into hovered or highlighted slots.
+- **One-Click Random-Title Draft Creation**: Create a new Template draft with a generated title directly from the Side Panel.
+
+### Changed
+- **Automatic `< 1 MB` Image Upload Compression**: Compress custom slot images client-side to `< 1 MB` WebP before upload.
+- Refined direct paste handling in `TemplateGridEditor` and updated README and Chrome Web Store assets.
+
 ## [0.1.4] - 2026-12-24
 
 ### Added

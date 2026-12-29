@@ -31,4 +31,10 @@ export type ExtensionMessage =
   | { type: 'SCAN_RESULT_READY'; payload: CapturedCropPayload }
   | { type: 'SCAN_ERROR'; message: string }
   | { type: 'OPEN_LOGIN_POPUP' }
-  | { type: 'AUTH_COMPLETED' };
+  | { type: 'AUTH_COMPLETED' }
+  | {
+      type: 'SEARCH_ARTWORK_ON_GOOGLE';
+      imageUrl: string;
+      imageDataUrl?: string;
+      filename?: string;
+    };

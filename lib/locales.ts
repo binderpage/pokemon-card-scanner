@@ -1,4 +1,4 @@
-export const CARD_LOCALES = ['en', 'ja', 'fr', 'ko'] as const;
+export const CARD_LOCALES = ['en', 'ja', 'fr', 'ko', 'zh'] as const;
 
 export type CardLocale = (typeof CARD_LOCALES)[number];
 
@@ -10,6 +10,7 @@ export const CARD_LOCALE_META: Record<
   ja: { flag: '🇯🇵', label: 'Japanese', short: 'JA' },
   fr: { flag: '🇫🇷', label: 'French', short: 'FR' },
   ko: { flag: '🇰🇷', label: 'Korean', short: 'KO' },
+  zh: { flag: '🇨🇳', label: 'Chinese', short: 'ZH' },
 };
 
 export interface GridOption {

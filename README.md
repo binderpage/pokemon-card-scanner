@@ -39,7 +39,7 @@
 
 - **Scan on any webpage** — Click a card or drag a crop box around a single slot in a 3×3 binder photo on Reddit, eBay, Mercari, X, forums, or deck guides.
 - **~7 ms local recognition** — Runs 100% inside your browser using a compact visual fingerprint index cached in IndexedDB. **No screenshots or browsing history are ever uploaded.**
-- **4 TCG languages** — Switch seamlessly between **English (`EN`)**, **Japanese (`JA`)**, **French (`FR`)**, and **Korean (`KO`)** right inside the Chrome Side Panel, with ranked top-5 alternate matches and one-click copyable card IDs.
+- **5 TCG languages** — Switch seamlessly between **English (`EN`)**, **Japanese (`JA`)**, **French (`FR`)**, **Korean (`KO`)**, and **Chinese (`ZH`)** right inside the Chrome Side Panel, with ranked top-5 alternate matches and one-click copyable card IDs.
 - **Keyboard-first workflow** — Trigger scans via the toolbar icon, right-click menu (**Identify Pokémon Card**), or **`Alt+Shift+A`** (`⌥⇧A` on Mac) with aligned OS-aware shortcut icons; press **`Esc`** anytime to cancel and **`Enter`** to run **Add & Scan Next** (Binder mode) or scan the next empty slot (Template mode).
 - **In-panel Template Grid Editor** — Switch to **Template** mode to view and edit your BinderPage layout in true `8:11` card proportions (`2×2` to `6×6` visual grid size picker):
   - Click any empty slot to scan straight into it, or press `Alt+Shift+A` / `Enter` to auto-fill the next empty slot with instant optimistic placement, one-click alternate match hot-swap, and **Undo**.

@@ -5,6 +5,7 @@ import {
   IconLoader2,
   IconLock,
   IconPhotoPlus,
+  IconPhotoSearch,
   IconPlus,
   IconRefresh,
   IconX,
@@ -50,6 +51,7 @@ interface TemplateGridEditorProps {
   isPro: boolean;
   targetSlotId?: string | null;
   lastPlacedItemId?: string | null;
+  searchingArtItemId?: string | null;
   scanShortcut?: string;
   isMac?: boolean;
   onItemsChange: (nextItems: TemplateGridItem[]) => void;
@@ -59,6 +61,8 @@ interface TemplateGridEditorProps {
   onScanPage?: () => void;
   onRequestUpload: (item: TemplateGridItem) => void;
   onDropImageFile: (item: TemplateGridItem, file: File) => void;
+  onDropImageUrl?: (item: TemplateGridItem, imageUrl: string) => void;
+  onSearchOriginalArt?: (item: TemplateGridItem) => void;
   onRequestCrop: (item: TemplateGridItem) => void;
   onClearSlot: (item: TemplateGridItem) => void;
   onProRequired: (feature: 'merge' | 'upload') => void;
@@ -93,7 +97,20 @@ function useBoxWidth(): {
   return { ref, width };
 }
 
-function toRect(item: TemplateGridItem): GridItemRect {
+function toRect(item: TemplateGridItem, lockResize = false): GridItemRect {
+  if (lockResize) {
+    return {
+      i: item.i,
+      x: item.x,
+      y: item.y,
+      w: item.w,
+      h: item.h,
+      minW: item.w,
+      maxW: item.w,
+      minH: item.h,
+      maxH: item.h,
+    };
+  }
   return { i: item.i, x: item.x, y: item.y, w: item.w, h: item.h };
 }
 
@@ -224,14 +241,41 @@ function extractClipboardImage(data: DataTransfer | null): File | null {
   return null;
 }
 
-function hasDraggedFiles(event: DragEvent): boolean {
-  return Array.from(event.dataTransfer?.types ?? []).includes('Files');
+function hasDraggedImage(event: DragEvent): boolean {
+  const types = Array.from(event.dataTransfer?.types ?? []);
+  return (
+    types.includes('Files') ||
+    types.includes('text/uri-list') ||
+    types.includes('text/html')
+  );
+}
+
+function extractDraggedImageUrl(data: DataTransfer | null): string | null {
+  if (!data) return null;
+  const html = data.getData('text/html');
+  if (html) {
+    const match = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (match?.[1] && /^https?:\/\//i.test(match[1])) {
+      return match[1].replace(/&amp;/g, '&');
+    }
+  }
+  const uriList = data.getData('text/uri-list') || data.getData('text/plain');
+  if (uriList) {
+    const first = uriList
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line && !line.startsWith('#'));
+    if (first && /^https?:\/\//i.test(first)) {
+      return first;
+    }
+  }
+  return null;
 }
 
 /**
  * 侧边栏模板网格编辑器：与主站 page-preview.tsx 统一使用 react-grid-layout（GridLayout + swapCompactor）。
  * - 完整保持主站 8:11 卡位比例、拖拽换位、右下角拖角合并/拆分（Pro）、拖拽图片上传、悬停粘贴图片；
- * - 点空槽直接触发定点扫描落位；已有卡槽通过悬停按钮进行重扫替换、上传自定义图、裁剪或移除。
+ * - 点空槽直接触发定点扫描落位；已有卡槽通过悬停按钮进行重扫替换、上传自定义图、搜原图、裁剪或移除。
  */
 export function TemplateGridEditor({
   layout,
@@ -245,6 +289,7 @@ export function TemplateGridEditor({
   isPro,
   targetSlotId = null,
   lastPlacedItemId = null,
+  searchingArtItemId = null,
   scanShortcut,
   isMac = false,
   onItemsChange,
@@ -254,6 +299,8 @@ export function TemplateGridEditor({
   onScanPage,
   onRequestUpload,
   onDropImageFile,
+  onDropImageUrl,
+  onSearchOriginalArt,
   onRequestCrop,
   onClearSlot,
   onProRequired,
@@ -261,6 +308,8 @@ export function TemplateGridEditor({
   const { ref: containerRef, width } = useBoxWidth();
   const [live, setLive] = useState<GridItemRect[] | null>(null);
   const [dropHoverId, setDropHoverId] = useState<string | null>(null);
+  // 缩放被拦截（非 Pro 或非法跨块合并）时递增，强制 GridLayout 回退内部布局态
+  const [layoutResetKey, setLayoutResetKey] = useState(0);
   // react-grid-layout@2.3.0 的 GridItemInner 将实时坐标存在 ref 中，手势期间轻量触发重渲染保证跟手
   const [, setGestureTick] = useState(0);
 
@@ -281,25 +330,31 @@ export function TemplateGridEditor({
   const pasteHandlerRef = useRef({
     items,
     isBusy,
+    searchingArtItemId,
     onDropImageFile,
+    onDropImageUrl,
   });
   pasteHandlerRef.current = {
     items,
     isBusy,
+    searchingArtItemId,
     onDropImageFile,
+    onDropImageUrl,
   };
 
-  // 与主站一致：鼠标悬停在任意卡槽上时，按 Cmd/Ctrl+V 直接粘贴剪贴板图片到该卡槽
+  // 支持直接复制图片后按 Cmd/Ctrl+V 粘贴到卡槽：优先粘贴到鼠标悬停卡槽，其次粘贴到当前搜原图高亮卡槽
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
       const hovered = hoveredSlotRef.current;
-      if (!hovered) return;
       const {
         items: curItems,
         isBusy: curBusy,
+        searchingArtItemId: activeArtId,
         onDropImageFile: handleFile,
+        onDropImageUrl: handleUrl,
       } = pasteHandlerRef.current;
       if (curBusy || dragStartRef.current || resizeRef.current) return;
+      if (!hovered && !activeArtId) return;
       if (
         isEditableTarget(event.target) ||
         isEditableTarget(document.activeElement)
@@ -312,19 +367,29 @@ export function TemplateGridEditor({
       ) {
         return;
       }
-      const file = extractClipboardImage(event.clipboardData);
-      if (!file) return;
-      const targetItem =
-        curItems.find((entry) => entry.i === hovered.i) ??
-        curItems.find(
-          (entry) => entry.x === hovered.x && entry.y === hovered.y
-        );
+      const targetItem = hovered
+        ? (curItems.find((entry) => entry.i === hovered.i) ??
+          curItems.find(
+            (entry) => entry.x === hovered.x && entry.y === hovered.y
+          ))
+        : activeArtId
+          ? curItems.find((entry) => entry.i === activeArtId)
+          : undefined;
       if (!targetItem) {
         hoveredSlotRef.current = null;
         return;
       }
-      event.preventDefault();
-      handleFile(targetItem, file);
+      const file = extractClipboardImage(event.clipboardData);
+      if (file) {
+        event.preventDefault();
+        handleFile(targetItem, file);
+        return;
+      }
+      const imgUrl = extractDraggedImageUrl(event.clipboardData);
+      if (imgUrl && handleUrl) {
+        event.preventDefault();
+        handleUrl(targetItem, imgUrl);
+      }
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
@@ -374,6 +439,7 @@ export function TemplateGridEditor({
     () => ({ cancel: '.binder-no-drag', threshold: 6 }),
     []
   );
+  const resizeConfig = useMemo(() => ({ enabled: !isBusy }), [isBusy]);
   const gridConfig = useMemo(
     () => ({
       cols: layout.cols,
@@ -386,8 +452,8 @@ export function TemplateGridEditor({
   );
 
   const rects = useMemo<GridItemRect[]>(
-    () => live ?? items.map(toRect),
-    [live, items]
+    () => live ?? items.map((item) => toRect(item, mergeLocked)),
+    [live, items, mergeLocked]
   );
 
   // item 增删或网格行列切换时丢弃进行中的临时布局
@@ -525,10 +591,11 @@ export function TemplateGridEditor({
               </div>
             ) : (
               <GridLayout
-                key={`${layout.cols}x${layout.rows}`}
+                key={`${layout.cols}x${layout.rows}:${layoutResetKey}`}
                 className="binder-grid"
                 compactor={swapCompactor}
                 dragConfig={dragConfig}
+                resizeConfig={resizeConfig}
                 gridConfig={gridConfig}
                 layout={rects}
                 onDrag={() => {
@@ -582,6 +649,7 @@ export function TemplateGridEditor({
                   if (mergeLocked || isBusy) {
                     resizeRef.current = null;
                     setLive(null);
+                    setLayoutResetKey((n) => n + 1);
                     return;
                   }
                   const snapshot = resizeRef.current;
@@ -597,7 +665,10 @@ export function TemplateGridEditor({
                           rectsOverlap(item, grown) &&
                           !isInside(item, grown)
                       );
-                      if (blocked) return;
+                      if (blocked) {
+                        setLayoutResetKey((n) => n + 1);
+                        return;
+                      }
                       if (grown.w > 1 || grown.h > 1) {
                         nextItems = snapshot.items.filter(
                           (item) =>
@@ -622,6 +693,8 @@ export function TemplateGridEditor({
                   const isDropTarget = dropHoverId === item.i;
                   const isTargeted = targetSlotId === item.i;
                   const isJustPlaced = lastPlacedItemId === item.i;
+                  const isSearchingArt = searchingArtItemId === item.i;
+                  const isMerged = item.w > 1 || item.h > 1;
                   const slotNum = slotNumberById.get(item.i);
 
                   return (
@@ -654,7 +727,7 @@ export function TemplateGridEditor({
                         }
                       }}
                       onDragOver={(e) => {
-                        if (isBusy || !hasDraggedFiles(e)) return;
+                        if (isBusy || !hasDraggedImage(e)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         e.dataTransfer.dropEffect = 'copy';
@@ -670,13 +743,22 @@ export function TemplateGridEditor({
                         }
                       }}
                       onDrop={(e) => {
-                        if (!hasDraggedFiles(e)) return;
-                        const file = e.dataTransfer.files?.[0];
+                        if (!hasDraggedImage(e)) return;
                         setDropHoverId(null);
-                        if (!file || isBusy) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onDropImageFile(item, file);
+                        if (isBusy) return;
+                        const file = e.dataTransfer.files?.[0];
+                        if (file) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onDropImageFile(item, file);
+                          return;
+                        }
+                        const imgUrl = extractDraggedImageUrl(e.dataTransfer);
+                        if (imgUrl && onDropImageUrl) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onDropImageUrl(item, imgUrl);
+                        }
                       }}
                       className={cn(
                         'group/slot relative overflow-hidden rounded-[6px] border transition-[border-color,box-shadow] duration-150',
@@ -687,6 +769,8 @@ export function TemplateGridEditor({
                           'z-20 border-solid border-primary bg-primary/10 ring-2 ring-primary/50',
                         isJustPlaced &&
                           'border-success ring-2 ring-success/60',
+                        isSearchingArt &&
+                          'z-10 border-primary ring-2 ring-primary',
                         isTargeted &&
                           !hasCard &&
                           'border-primary bg-background ring-2 ring-primary/35'
@@ -778,6 +862,24 @@ export function TemplateGridEditor({
                               <IconLock className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full bg-amber-500 p-[1px] text-white" />
                             )}
                           </button>
+
+                          {hasCard && (isMerged || custom) && onSearchOriginalArt && (
+                            <button
+                              type="button"
+                              title="Search original art on Google Lens"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSearchOriginalArt(item);
+                              }}
+                              className={cn(
+                                'pointer-events-auto inline-flex cursor-pointer items-center justify-center rounded-md bg-black/70 text-white backdrop-blur-xs transition-colors hover:bg-primary',
+                                isDense ? 'size-5' : 'size-5.5'
+                              )}
+                            >
+                              <IconPhotoSearch className="size-3" />
+                            </button>
+                          )}
 
                           {hasCard && custom && (
                             <button
