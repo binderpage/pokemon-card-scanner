@@ -1,19 +1,40 @@
 {
   "name": "@binderpage/core",
   "version": "0.1.0",
-  "description": "Shared core utilities for BinderPage and Pokemon Card Scanner: crop geometry, binder grid layout math, card visual fingerprinting, and image upload compression.",
+  "description": "Zero-dependency core engine for BinderPage and Pokemon Card Scanner: 8:11 binder grid layout math, non-destructive percentage crop geometry, 160-dim visual card fingerprinting, and image compression.",
+  "keywords": [
+    "binderpage",
+    "pokemon",
+    "pokemon-tcg",
+    "tcg",
+    "trading-cards",
+    "card-binder",
+    "binder-layout",
+    "card-scanner",
+    "card-identifier",
+    "image-fingerprint",
+    "crop-geometry",
+    "typescript"
+  ],
+  "author": {
+    "name": "BinderPage",
+    "url": "https://binderpage.com"
+  },
   "type": "module",
   "sideEffects": false,
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
+  "homepage": "https://binderpage.com",
+  "bugs": {
+    "url": "https://github.com/binderpage/pokemon-card-scanner/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/binderpage/pokemon-card-scanner.git",
     "directory": "packages/core"
   },
-  "homepage": "https://binderpage.com",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
