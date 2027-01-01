@@ -546,10 +546,8 @@ export function detectMichiGridDimensions(
   probe.width = 0;
   probe.height = 0;
 
-  let bestCols = fallback.cols;
-  let bestRows = fallback.rows;
-  let bestScore = -1;
   const scoresByKey: Record<string, number> = {};
+  const scored: Array<{ cols: number; rows: number; score: number }> = [];
 
   for (const cand of candidates) {
     const cols = Math.max(1, Math.floor(cand.cols));
@@ -610,17 +608,33 @@ export function detectMichiGridDimensions(
       0.3 * aspectScore;
 
     scoresByKey[`${cols}x${rows}`] = score;
-    if (score > bestScore) {
-      bestScore = score;
-      bestCols = cols;
-      bestRows = rows;
+    scored.push({ cols, rows, score });
+  }
+
+  // 先求出全局最高分，再在最高分 0.01 容差内优先取格数更细的网格（倍数网格消歧），避免遍历顺序影响结果。
+  let maxScore = -1;
+  for (const item of scored) {
+    if (item.score > maxScore) maxScore = item.score;
+  }
+  let best = { cols: fallback.cols, rows: fallback.rows, score: 0 };
+  let hasBest = false;
+  for (const item of scored) {
+    if (item.score < maxScore - 0.01) continue;
+    if (
+      !hasBest ||
+      item.cols * item.rows > best.cols * best.rows ||
+      (item.cols * item.rows === best.cols * best.rows &&
+        item.score > best.score)
+    ) {
+      best = item;
+      hasBest = true;
     }
   }
 
   return {
-    cols: bestCols,
-    rows: bestRows,
-    score: Math.max(0, bestScore),
+    cols: best.cols,
+    rows: best.rows,
+    score: Math.max(0, best.score),
     scoresByKey,
   };
 }

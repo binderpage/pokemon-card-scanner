@@ -30,6 +30,8 @@ import {
   PAGE_INSET_X,
   type TemplateGridItem,
   applyItemLayout,
+  getCroppedImageStyle,
+  getItemCropArea,
   isCustomCard,
   isInside,
   pageAspectRatio,
@@ -777,15 +779,30 @@ export function TemplateGridEditor({
                       )}
                     >
                       {hasCard && item.card ? (
-                        <img
-                          src={item.card.image}
-                          alt={item.card.name}
-                          draggable={false}
-                          className={cn(
-                            'pointer-events-none size-full',
-                            custom ? 'object-cover' : 'object-contain p-[2px]'
-                          )}
-                        />
+                        (() => {
+                          const cropArea = getItemCropArea(item.crop);
+                          return (
+                            <img
+                              src={item.card.image}
+                              alt={item.card.name}
+                              draggable={false}
+                              style={
+                                cropArea
+                                  ? getCroppedImageStyle(cropArea)
+                                  : undefined
+                              }
+                              className={cn(
+                                'pointer-events-none',
+                                !cropArea &&
+                                  (
+                                    custom
+                                      ? 'size-full object-cover'
+                                      : 'size-full object-contain p-[2px]'
+                                  )
+                              )}
+                            />
+                          );
+                        })()
                       ) : (
                         <div
                           className={cn(

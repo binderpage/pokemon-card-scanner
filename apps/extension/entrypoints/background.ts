@@ -112,7 +112,7 @@ async function cancelActiveScan(): Promise<void> {
 
 async function startScanOnActiveTab(
   explicitTab?: chrome.tabs.Tab,
-  scanMode: ScanMode = 'card'
+  scanMode: ScanMode = 'auto'
 ) {
   const scanToken = ++activeScanToken;
   try {
@@ -389,7 +389,9 @@ export default defineBackground(() => {
     chrome.contextMenus.removeAll(() => {
       chrome.contextMenus.create({
         id: CONTEXT_MENU_ID,
-        title: IS_DEV ? 'Scan Pokemon Card (DEV)' : 'Scan Pokemon Card',
+        title: IS_DEV
+          ? 'Scan Pokemon Card / Page (DEV)'
+          : 'Scan Pokemon Card / Page',
         contexts: ['page', 'image'],
       });
     });
@@ -454,7 +456,7 @@ export default defineBackground(() => {
   chrome.runtime.onMessage.addListener(
     (message: ExtensionMessage, sender, sendResponse) => {
       if (message.type === 'START_SCAN') {
-        void startScanOnActiveTab(undefined, message.mode ?? 'card');
+        void startScanOnActiveTab(undefined, message.mode ?? 'auto');
         sendResponse({ ok: true });
         return false;
       }
@@ -490,8 +492,7 @@ export default defineBackground(() => {
           ) {
             sendRuntimeMessageSafe({
               type: 'SCAN_ERROR',
-              message:
-                'Captured screenshot expired. Please click Scan Card again.',
+              message: 'Captured screenshot expired. Please click Scan again.',
             });
             return;
           }
@@ -501,7 +502,7 @@ export default defineBackground(() => {
             rect: message.rect,
             sourceUrl: message.sourceUrl,
             sourceTitle: message.sourceTitle,
-            mode: pending.mode ?? 'card',
+            mode: pending.mode ?? 'auto',
           };
 
           // 先写入 session storage 兜底，防止首次打开 Side Panel 时监听尚未就绪丢结果

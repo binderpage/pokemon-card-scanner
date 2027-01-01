@@ -12,8 +12,8 @@ interface CardRect {
 
 /**
  * 检测鼠标下方是否存在目标图像元素（img / canvas / 背景图）。
- * - card 模式：仅匹配单卡比例（约 63:88，容差 0.58–0.88）与单卡尺寸，避免误选中整页 9 格大图；
- * - page 模式：允许选中整页卡册大图（最小 100×100，宽高比 0.45–2.2），一键点选整张图。
+ * - card 模式（单槽位定向重扫）：仅匹配单卡比例（约 63:88，容差 0.58–0.88）与单卡尺寸；
+ * - auto / page 模式：同时支持单张卡牌图与整页卡册大图（最小 100×100，宽高比 0.45–2.2），一键点选或拖拽框选均可。
  */
 function findCardRectAtPoint(
   host: HTMLElement,
@@ -28,20 +28,20 @@ function findCardRectAtPoint(
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const isPageMode = mode === 'page';
+  const isCardOnly = mode === 'card';
 
   for (const el of elements) {
     if (el === host || el === document.documentElement || el === document.body) {
       continue;
     }
 
-    const isMedia =
-      el.tagName === 'IMG' ||
-      el.tagName === 'CANVAS' ||
-      (el instanceof HTMLElement &&
-        getComputedStyle(el).backgroundImage !== 'none');
+    const isImgOrCanvas = el.tagName === 'IMG' || el.tagName === 'CANVAS';
+    const hasBgImage =
+      !isImgOrCanvas &&
+      el instanceof HTMLElement &&
+      getComputedStyle(el).backgroundImage.includes('url(');
 
-    if (!isMedia) continue;
+    if (!isImgOrCanvas && !hasBgImage) continue;
 
     const r = el.getBoundingClientRect();
     const x = Math.max(0, r.left);
@@ -51,23 +51,27 @@ function findCardRectAtPoint(
     const width = right - x;
     const height = bottom - y;
 
-    if (isPageMode) {
-      if (width < 100 || height < 100) {
-        continue;
-      }
-      const ratio = width / height;
-      if (ratio >= 0.45 && ratio <= 2.2) {
-        return { x, y, width, height };
-      }
-      continue;
-    }
-
-    if (width < 40 || height < 56 || width > 620 || height > 860) {
+    if (width < 40 || height < 56) {
       continue;
     }
 
     const ratio = width / height;
-    if (ratio >= 0.58 && ratio <= 0.88) {
+    const matchesSingleCard =
+      width <= 620 && height <= 860 && ratio >= 0.58 && ratio <= 0.88;
+    if (matchesSingleCard) {
+      return { x, y, width, height };
+    }
+
+    const areaRatio = (width * height) / Math.max(1, vw * vh);
+    const maxAreaRatio = hasBgImage ? 0.65 : 0.9;
+    if (
+      !isCardOnly &&
+      width >= 100 &&
+      height >= 100 &&
+      ratio >= 0.45 &&
+      ratio <= 2.2 &&
+      areaRatio < maxAreaRatio
+    ) {
       return { x, y, width, height };
     }
   }
@@ -186,19 +190,18 @@ export default defineUnlistedScript(() => {
   const backdrop = document.createElement('div');
   backdrop.className = 'backdrop';
 
+  const rawMode = (window as unknown as { __pci_scan_mode__?: ScanMode })
+    .__pci_scan_mode__;
   const scanMode: ScanMode =
-    (window as unknown as { __pci_scan_mode__?: ScanMode }).__pci_scan_mode__ ===
-    'page'
-      ? 'page'
-      : 'card';
-  const isPageMode = scanMode === 'page';
+    rawMode === 'card' || rawMode === 'page' ? rawMode : 'auto';
+  const isCardOnly = scanMode === 'card';
 
   const hint = document.createElement('div');
   hint.className = 'hint';
   const hintLabel = document.createElement('span');
-  hintLabel.textContent = isPageMode
-    ? 'Click a binder page image or drag to select'
-    : 'Click a card or drag to select';
+  hintLabel.textContent = isCardOnly
+    ? 'Click a card or drag to select'
+    : 'Click a card or page, or drag to select';
   const escButton = document.createElement('button');
   escButton.type = 'button';
   escButton.textContent = 'ESC';
@@ -209,7 +212,7 @@ export default defineUnlistedScript(() => {
   hoverBox.className = 'hover-box';
   const hoverBadge = document.createElement('div');
   hoverBadge.className = 'hover-badge';
-  hoverBadge.textContent = isPageMode ? 'Click to scan page' : 'Click to scan';
+  hoverBadge.textContent = 'Click to scan';
   hoverBox.appendChild(hoverBadge);
 
   const selection = document.createElement('div');
@@ -243,16 +246,13 @@ export default defineUnlistedScript(() => {
     selection.style.height = `${height}px`;
 
     if (width > 12 && height > 12) {
-      if (isPageMode) {
-        badge.textContent = `${Math.round(width)}×${Math.round(height)} · Binder page`;
-      } else {
-        const ratio = width / height;
-        const ideal = 63 / 88;
-        const close = Math.abs(ratio - ideal) < 0.14;
-        badge.textContent = close
+      const ratio = width / height;
+      const ideal = 63 / 88;
+      const close = Math.abs(ratio - ideal) < 0.14;
+      badge.textContent =
+        isCardOnly && close
           ? `${Math.round(width)}×${Math.round(height)} · Card ratio`
           : `${Math.round(width)}×${Math.round(height)}`;
-      }
     } else {
       badge.textContent = '';
     }

@@ -15,6 +15,7 @@ import {
 } from '@tabler/icons-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  type CropConfirmValue,
   type CropStateValue,
   ImageCropDialog,
 } from '@/components/template/image-crop-dialog';
@@ -63,6 +64,7 @@ import {
   clearItemCard,
   compressOriginalToDataUrl,
   dataUrlToFile,
+  extractOriginalKeyFromUrl,
   resolveOriginalImageUrl,
   serializeTemplateItems,
   newItemId,
@@ -85,7 +87,10 @@ import {
   detectMichiGridDimensions,
   detectMichiPageRegions,
 } from '@/lib/michi-page-detect';
-import { loadSavedSliceParams } from '@/lib/page-grid-slice';
+import {
+  computePageGridCells,
+  loadSavedSliceParams,
+} from '@/lib/page-grid-slice';
 import {
   CARD_LOCALES,
   CARD_LOCALE_META,
@@ -93,7 +98,11 @@ import {
   type GridOption,
   TEMPLATE_GRID_OPTIONS,
 } from '@/lib/locales';
-import type { CapturedCropPayload, ExtensionMessage } from '@/lib/messages';
+import type {
+  CapturedCropPayload,
+  ExtensionMessage,
+  ScanMode,
+} from '@/lib/messages';
 import { cn } from '@/lib/utils';
 
 interface DisplayMatch {
@@ -408,6 +417,8 @@ export default function App() {
     canvas: HTMLCanvasElement;
     previewUrl: string;
     sourceUrl: string;
+    cols?: number;
+    rows?: number;
   } | null>(null);
   const [fillingPage, setFillingPage] = useState(false);
 
@@ -803,7 +814,12 @@ export default function App() {
     async (
       fp: Float32Array,
       targetLocale: CardLocale,
-      reason: 'scan' | 'locale' = 'scan'
+      reason: 'scan' | 'locale' = 'scan',
+      precomputed?: {
+        matches: DisplayMatch[];
+        elapsedMs: number;
+        indexCount: number;
+      }
     ) => {
       setMatching(true);
       setScanError(null);
@@ -812,20 +828,26 @@ export default function App() {
       setTemplateResult(null);
       let resolved: DisplayMatch[] = [];
       try {
-        const started = performance.now();
-        const index = await loadFingerprintIndex(targetLocale);
-        const rawMatches = matchFingerprint(fp, index.vectors, index.ids, 6);
-        setElapsedMs(Math.round(performance.now() - started));
-        setIndexCount(index.count);
+        if (precomputed) {
+          resolved = precomputed.matches;
+          setElapsedMs(precomputed.elapsedMs);
+          setIndexCount(precomputed.indexCount);
+        } else {
+          const started = performance.now();
+          const index = await loadFingerprintIndex(targetLocale);
+          const rawMatches = matchFingerprint(fp, index.vectors, index.ids, 6);
+          setElapsedMs(Math.round(performance.now() - started));
+          setIndexCount(index.count);
 
-        for (const item of rawMatches) {
-          const meta = index.cardsById.get(item.externalId);
-          if (meta) {
-            resolved.push({
-              externalId: item.externalId,
-              score: item.score,
-              meta,
-            });
+          for (const item of rawMatches) {
+            const meta = index.cardsById.get(item.externalId);
+            if (meta) {
+              resolved.push({
+                externalId: item.externalId,
+                score: item.score,
+                meta,
+              });
+            }
           }
         }
         setMatches(resolved);
@@ -852,11 +874,13 @@ export default function App() {
       if (!inTemplate || !resolved[0]) return;
 
       if (reason === 'scan') {
+        const pendingAutoCreate = pendingAutoCreateDraftRef.current;
+        pendingAutoCreateDraftRef.current = null;
         let targetDraft = curDraft;
-        if (!targetDraft) {
+        if (pendingAutoCreate || !targetDraft) {
           try {
             const sourceUrl = await getActiveTabSourceUrl();
-            const title = resolveDefaultTitle();
+            const title = resolveDefaultTitle(pendingAutoCreate?.title);
             const createdRes = await createTemplateDraftWithCards({
               title,
               cols: gridOpt.cols,
@@ -1219,21 +1243,116 @@ export default function App() {
     async (payload: CapturedCropPayload) => {
       setScanning(false);
       setScanError(null);
+      setMatching(true);
       try {
         const { canvas, previewUrl } = await cropCapturedPayload(payload);
-        if (payload.mode === 'page') {
+        const requestedMode: ScanMode = payload.mode ?? 'auto';
+
+        let resolvedAsPage = requestedMode === 'page';
+        let detectedGrid: ReturnType<typeof detectMichiGridDimensions> | null =
+          null;
+        let precomputedFp: Float32Array | null = null;
+        let precomputedSingleMatch: {
+          matches: DisplayMatch[];
+          elapsedMs: number;
+          indexCount: number;
+        } | null = null;
+
+        if (requestedMode === 'auto') {
+          const started = performance.now();
+          const index = await loadFingerprintIndex(locale);
+          precomputedFp = extractFingerprintFromSource(canvas);
+          const rawMatches = matchFingerprint(
+            precomputedFp,
+            index.vectors,
+            index.ids,
+            6
+          );
+          const resolvedMatches: DisplayMatch[] = [];
+          for (const item of rawMatches) {
+            const meta = index.cardsById.get(item.externalId);
+            if (meta) {
+              resolvedMatches.push({
+                externalId: item.externalId,
+                score: item.score,
+                meta,
+              });
+            }
+          }
+          precomputedSingleMatch = {
+            matches: resolvedMatches,
+            elapsedMs: Math.round(performance.now() - started),
+            indexCount: index.count,
+          };
+          const singleScore = rawMatches[0]?.score ?? 0;
+
+          // 1. 整图高置信度直接命中单卡（>= 0.78）：直接走单卡流程
+          // 2. 否则尺寸足够时检测网格缝隙，自动判断是否为整页卡册
+          if (singleScore < 0.78 && canvas.width >= 160 && canvas.height >= 160) {
+            detectedGrid = detectMichiGridDimensions(
+              canvas,
+              TEMPLATE_GRID_OPTIONS
+            );
+            const aspect = canvas.width / Math.max(1, canvas.height);
+
+            if (
+              detectedGrid.score >= 0.72 ||
+              (aspect >= 0.95 && detectedGrid.score >= 0.65)
+            ) {
+              resolvedAsPage = true;
+            } else if (detectedGrid.score >= 0.45) {
+              const sliceParams = loadSavedSliceParams();
+              const sampleCells = computePageGridCells(
+                detectedGrid.cols,
+                detectedGrid.rows,
+                sliceParams
+              );
+              let cardCellHits = 0;
+              const minCellScore = Math.max(0.74, singleScore + 0.04);
+              for (const cell of sampleCells) {
+                const sub = cropRegionToCanvas(canvas, {
+                  x: Math.round(cell.x * canvas.width),
+                  y: Math.round(cell.y * canvas.height),
+                  width: Math.max(1, Math.round(cell.w * canvas.width)),
+                  height: Math.max(1, Math.round(cell.h * canvas.height)),
+                });
+                try {
+                  const cellFp = extractFingerprintFromSource(sub);
+                  const cellTop = matchFingerprint(
+                    cellFp,
+                    index.vectors,
+                    index.ids,
+                    1
+                  )[0];
+                  if (cellTop && cellTop.score >= minCellScore) {
+                    cardCellHits += 1;
+                    if (cardCellHits >= 2) break;
+                  }
+                } finally {
+                  sub.width = 0;
+                  sub.height = 0;
+                }
+              }
+              if (cardCellHits >= 2) {
+                resolvedAsPage = true;
+              }
+            }
+          }
+        }
+
+        if (resolvedAsPage) {
+          setMatching(false);
           const pendingAutoCreate = pendingAutoCreateDraftRef.current;
           pendingAutoCreateDraftRef.current = null;
+          const detected =
+            detectedGrid ??
+            detectMichiGridDimensions(canvas, TEMPLATE_GRID_OPTIONS);
           const {
             isTemplateWorkbench: inTemplate,
             selectedDraft: curDraft,
             newTemplateGrid: fallbackGrid,
           } = templateContextRef.current;
           if (inTemplate) {
-            const detected = detectMichiGridDimensions(
-              canvas,
-              TEMPLATE_GRID_OPTIONS
-            );
             const resolvedCols =
               detected.score >= 0.45 ? detected.cols : fallbackGrid.cols;
             const resolvedRows =
@@ -1320,14 +1439,26 @@ export default function App() {
             canvas,
             previewUrl,
             sourceUrl: payload.sourceUrl,
+            ...(detected.score >= 0.45
+              ? { cols: detected.cols, rows: detected.rows }
+              : {}),
           });
           return;
         }
-        const fp = extractFingerprintFromSource(canvas);
+        const fp = precomputedFp ?? extractFingerprintFromSource(canvas);
+        canvas.width = 0;
+        canvas.height = 0;
         lastFingerprintRef.current = fp;
-        await runMatchWithFingerprint(fp, locale, 'scan');
+        await runMatchWithFingerprint(
+          fp,
+          locale,
+          'scan',
+          precomputedSingleMatch ?? undefined
+        );
       } catch (err) {
+        setMatching(false);
         pendingScanSlotRef.current = null;
+        pendingAutoCreateDraftRef.current = null;
         setScanError(
           err instanceof Error ? err.message : 'Failed to process crop'
         );
@@ -1389,24 +1520,16 @@ export default function App() {
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [processScanPayload, refreshAccountData]);
 
-  const handleStartScan = () => {
+  const handleStartScan = (mode: ScanMode = 'auto') => {
+    if (matching || submitting || draftSaving || fillingPage || uploadingItemId) {
+      return;
+    }
     setScanError(null);
     setActionError(null);
     setScanning(true);
     chrome.runtime.sendMessage({
       type: 'START_SCAN',
-      mode: 'card',
-    } satisfies ExtensionMessage);
-  };
-
-  const handleStartPageScan = () => {
-    if (submitting || draftSaving || fillingPage || uploadingItemId) return;
-    setScanError(null);
-    setActionError(null);
-    setScanning(true);
-    chrome.runtime.sendMessage({
-      type: 'START_SCAN',
-      mode: 'page',
+      mode,
     } satisfies ExtensionMessage);
   };
 
@@ -2011,13 +2134,14 @@ export default function App() {
         handleProRequired('upload');
         return;
       }
-      const source = item.crop?.source
-        ? resolveOriginalImageUrl(item.crop.source)
+      const existingKey = item.crop?.source?.startsWith(
+        'template-covers/originals/'
+      )
+        ? item.crop.source
+        : extractOriginalKeyFromUrl(item.card.image);
+      const source = existingKey
+        ? resolveOriginalImageUrl(existingKey)
         : item.card.image;
-      const existingKey =
-        item.crop?.source?.startsWith('template-covers/originals/')
-          ? item.crop.source
-          : null;
       setActionError(null);
       setCropSession({
         item,
@@ -2031,7 +2155,12 @@ export default function App() {
           item.h
         ),
         initialCrop: item.crop
-          ? { x: item.crop.x, y: item.crop.y, zoom: item.crop.zoom }
+          ? {
+              x: item.crop.x,
+              y: item.crop.y,
+              zoom: item.crop.zoom,
+              ...(item.crop.area ? { area: item.crop.area } : {}),
+            }
           : undefined,
       });
     },
@@ -2039,36 +2168,104 @@ export default function App() {
   );
 
   const handleCropConfirm = useCallback(
-    async (result: { dataUrl: string; crop: CropStateValue }) => {
+    async (result: { crop: CropConfirmValue }) => {
       if (!cropSession || !selectedDraft) return;
       const targetItem = cropSession.item;
       setUploadingItemId(targetItem.i);
       setActionError(null);
       try {
-        const croppedFile = await dataUrlToFile(
-          result.dataUrl,
-          'template-slot'
-        );
-        const originalFile = cropSession.originalDataUrl
-          ? await dataUrlToFile(cropSession.originalDataUrl, 'template-original')
-          : null;
-        const uploaded = await uploadTemplateSlotImage({
-          file: croppedFile,
-          originalFile,
-          originalKey: cropSession.originalKey,
-          name: cropSession.name,
-        });
+        let nextCard = targetItem.card;
+        let resolvedOriginalKey = cropSession.originalKey;
+
+        if (cropSession.originalDataUrl) {
+          // 首次上传：只传原图单次落盘到 originals/，不再生成裁剪副本
+          const originalFile = await dataUrlToFile(
+            cropSession.originalDataUrl,
+            'template-original'
+          );
+          const uploaded = await uploadTemplateSlotImage({
+            file: originalFile,
+            name: cropSession.name,
+          });
+          nextCard = uploaded.card;
+          resolvedOriginalKey = uploaded.originalKey;
+        } else if (cropSession.originalKey) {
+          const alreadyUsingOriginal =
+            Boolean(targetItem.card) &&
+            (targetItem.crop?.area != null ||
+              extractOriginalKeyFromUrl(targetItem.card?.image) ===
+                cropSession.originalKey);
+          if (!alreadyUsingOriginal) {
+            // 历史旧卡槽 card.image 仍指向旧 slots/ 裁剪副本：切回已有原图记录，不重传图片
+            const uploaded = await uploadTemplateSlotImage({
+              originalKey: cropSession.originalKey,
+              name: cropSession.name,
+            });
+            nextCard = uploaded.card;
+            resolvedOriginalKey = uploaded.originalKey ?? cropSession.originalKey;
+          }
+        } else {
+          // 极少数无 originalKey 的历史旧图兜底：统一格式并压缩后再转存一次原图到 originals/
+          const res = await fetch(cropSession.imageSrc);
+          if (!res.ok) throw new Error(`Failed to fetch image (${res.status})`);
+          let blob = await res.blob();
+          const supportedTypes = new Set([
+            'image/png',
+            'image/jpeg',
+            'image/webp',
+          ]);
+          if (!supportedTypes.has(blob.type)) {
+            const bitmap = await createImageBitmap(blob);
+            try {
+              const canvas = document.createElement('canvas');
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) throw new Error('Canvas 2D context unavailable');
+              ctx.drawImage(bitmap, 0, 0);
+              const converted = await new Promise<Blob | null>((resolve) =>
+                canvas.toBlob((b) => resolve(b), 'image/png')
+              );
+              if (!converted) throw new Error('Unsupported image format');
+              blob = converted;
+            } finally {
+              bitmap.close();
+            }
+          }
+          const ext =
+            blob.type === 'image/png'
+              ? 'png'
+              : blob.type === 'image/jpeg'
+                ? 'jpg'
+                : 'webp';
+          const rawFile = new File([blob], `template-original.${ext}`, {
+            type: blob.type,
+          });
+          const compressedDataUrl = await compressOriginalToDataUrl(rawFile);
+          const originalFile = await dataUrlToFile(
+            compressedDataUrl,
+            'template-original'
+          );
+          const uploaded = await uploadTemplateSlotImage({
+            file: originalFile,
+            name: cropSession.name,
+          });
+          nextCard = uploaded.card;
+          resolvedOriginalKey = uploaded.originalKey;
+        }
+
         const nextItems = draftItemsRef.current.map((it) =>
           it.i === targetItem.i
             ? {
                 ...it,
-                card: uploaded.card,
-                crop: uploaded.originalKey
+                ...(nextCard ? { card: nextCard } : {}),
+                crop: resolvedOriginalKey
                   ? {
-                      source: uploaded.originalKey,
+                      source: resolvedOriginalKey,
                       x: result.crop.x,
                       y: result.crop.y,
                       zoom: result.crop.zoom,
+                      area: result.crop.area,
                     }
                   : undefined,
               }
@@ -2094,14 +2291,14 @@ export default function App() {
     if (!selectedDraft || submitting || draftSaving || uploadingItemId) return;
     pendingScanSlotRef.current = item;
     setTargetSlotId(item.i);
-    handleStartScan();
+    handleStartScan('card');
   };
 
   const handleRescanSlot = (item: TemplateGridItem) => {
     if (!selectedDraft || submitting || draftSaving || uploadingItemId) return;
     pendingScanSlotRef.current = item;
     setTargetSlotId(item.i);
-    handleStartScan();
+    handleStartScan('card');
   };
 
   const handleScanNextTemplateSlot = () => {
@@ -2111,15 +2308,9 @@ export default function App() {
       (targetSlotId
         ? currentItems.find((it) => it.i === targetSlotId && !it.card)
         : null) ?? findNextEmptySlot(currentItems);
-    if (!target) {
-      setActionError(
-        'Template draft is full — hover a slot and click Rescan to replace it.'
-      );
-      return;
-    }
-    pendingScanSlotRef.current = target;
-    setTargetSlotId(target.i);
-    handleStartScan();
+    pendingScanSlotRef.current = null;
+    setTargetSlotId(target?.i ?? null);
+    handleStartScan('auto');
   };
 
   const handleSelectMatchIdx = (idx: number) => {
@@ -2309,7 +2500,7 @@ export default function App() {
       setScanning(true);
       chrome.runtime.sendMessage({
         type: 'START_SCAN',
-        mode: 'page',
+        mode: 'auto',
       } satisfies ExtensionMessage);
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 401) {
@@ -2351,6 +2542,7 @@ export default function App() {
           event.stopPropagation();
           setScanning(false);
           pendingScanSlotRef.current = null;
+          pendingAutoCreateDraftRef.current = null;
           if (isTemplateWorkbench) {
             setTargetSlotId(
               findNextEmptySlot(draftItemsRef.current)?.i ?? null
@@ -2727,6 +2919,7 @@ export default function App() {
                   variant="outline"
                   size="icon"
                   disabled={
+                    matching ||
                     submitting ||
                     draftSaving ||
                     fillingPage ||
@@ -2734,9 +2927,9 @@ export default function App() {
                   }
                   onClick={() => {
                     pendingAutoCreateDraftRef.current = {};
-                    handleStartPageScan();
+                    handleStartScan('auto');
                   }}
-                  title="New draft & scan page (auto-detects grid size)"
+                  title="New draft & scan (auto-detects card or binder page)"
                   className="shrink-0"
                 >
                   <IconPlus className="size-4" />
@@ -2744,13 +2937,14 @@ export default function App() {
               </div>
             </section>
 
-            {/* 扫描工具栏：与 Binder 模式统一，同时提供单卡 Scan Card 和整页 Page */}
+            {/* 扫描工具栏：统一单卡与整页框选识别 */}
             <section className="space-y-2.5">
               <div className="flex items-center gap-2">
                 <Button
                   type="button"
                   size="default"
                   disabled={
+                    matching ||
                     submitting ||
                     draftSaving ||
                     fillingPage ||
@@ -2760,48 +2954,28 @@ export default function App() {
                     if (selectedDraft) {
                       handleScanNextTemplateSlot();
                     } else {
-                      handleStartScan();
+                      handleStartScan('auto');
                     }
                   }}
+                  title="Click a card or binder page, or drag to select"
                   className="flex-1"
                 >
-                  {scanning ? (
+                  {fillingPage ? (
                     <>
                       <IconLoader2 className="size-4 animate-spin" />
-                      <span>Click a card or drag…</span>
+                      <span>Filling page…</span>
+                    </>
+                  ) : scanning ? (
+                    <>
+                      <IconLoader2 className="size-4 animate-spin" />
+                      <span>Click or drag on page…</span>
                     </>
                   ) : (
                     <>
                       <IconFocus2 className="size-4" />
-                      <span>Scan Card</span>
+                      <span>Scan</span>
                     </>
                   )}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="default"
-                  disabled={
-                    scanning ||
-                    fillingPage ||
-                    submitting ||
-                    draftSaving ||
-                    Boolean(uploadingItemId)
-                  }
-                  onClick={handleStartPageScan}
-                  title={
-                    selectedDraft
-                      ? 'Scan a full binder page (auto-detects merged Michi art)'
-                      : 'Scan a full binder page and create a new Michi draft'
-                  }
-                  className="shrink-0"
-                >
-                  {fillingPage ? (
-                    <IconLoader2 className="size-4 animate-spin" />
-                  ) : (
-                    <IconLayoutGrid className="size-4" />
-                  )}
-                  <span>{fillingPage ? 'Filling…' : 'Page'}</span>
                 </Button>
                 <ShortcutKeycaps
                   shortcut={scanShortcut}
@@ -2986,9 +3160,9 @@ export default function App() {
                 <span className="inline-flex items-center gap-2 font-medium">
                   <IconLoader2 className="size-3.5 animate-spin" />
                   <span>
-                    {scanningSlotNumber
+                    {scanningSlotNumber && pendingScanSlotRef.current
                       ? `Click a card or drag on page for slot #${scanningSlotNumber}…`
-                      : 'Click a card or drag on page…'}
+                      : 'Click a card or binder page, or drag to select…'}
                   </span>
                 </span>
                 <span className="font-mono text-[10px] opacity-75">Esc</span>
@@ -3004,7 +3178,7 @@ export default function App() {
             {renderMatchResultSection()}
           </>
         ) : authData ? (
-          /* 已登录 Binder 工作台：顶部选卡册 → 紧凑 Scan Card / Page 工具栏 → 识卡结果与添加操作 */
+          /* 已登录 Binder 工作台：顶部选卡册 → 统一单卡与整页框选识别工具栏 → 识卡结果与添加操作 */
           <>
             <section className="space-y-3">
               <div className="flex items-center justify-between">
@@ -3076,38 +3250,28 @@ export default function App() {
               </div>
             </section>
 
-            {/* 扫描工具栏：同时提供单卡 Scan Card 和整页 Page */}
+            {/* 扫描工具栏：统一单卡与整页框选识别 */}
             <section className="space-y-2.5">
               <div className="flex items-center gap-2">
                 <Button
                   type="button"
                   size="default"
-                  onClick={handleStartScan}
+                  disabled={matching || submitting || fillingPage}
+                  onClick={() => handleStartScan('auto')}
+                  title="Click a card or binder page, or drag to select"
                   className="flex-1"
                 >
                   {scanning ? (
                     <>
                       <IconLoader2 className="size-4 animate-spin" />
-                      <span>Click a card or drag…</span>
+                      <span>Click or drag on page…</span>
                     </>
                   ) : (
                     <>
                       <IconFocus2 className="size-4" />
-                      <span>{activeMatch ? 'Scan Another Card' : 'Scan Card'}</span>
+                      <span>{activeMatch ? 'Scan Again' : 'Scan'}</span>
                     </>
                   )}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="default"
-                  disabled={scanning}
-                  onClick={handleStartPageScan}
-                  title="Scan a full binder page image"
-                  className="shrink-0"
-                >
-                  <IconLayoutGrid className="size-4" />
-                  <span>Page</span>
                 </Button>
                 <ShortcutKeycaps
                   shortcut={scanShortcut}
@@ -3207,45 +3371,33 @@ export default function App() {
 
                   <div className="space-y-1">
                     <h1 className="text-sm font-semibold tracking-tight text-foreground">
-                      Scan any Pokémon card
+                      Scan Pokémon cards or pages
                     </h1>
                     <p className="text-xs leading-relaxed text-muted-foreground">
-                      Click a card image or drag to crop anywhere on this page.
+                      Click a card or binder page, or drag to crop anywhere on
+                      this page.
                     </p>
                   </div>
 
-                  <div className="mt-1 flex w-full items-center gap-2">
-                    <Button
-                      type="button"
-                      size="lg"
-                      onClick={handleStartScan}
-                      className="flex-1"
-                    >
-                      {scanning ? (
-                        <>
-                          <IconLoader2 className="size-4 animate-spin" />
-                          <span>Click a card or drag…</span>
-                        </>
-                      ) : (
-                        <>
-                          <IconFocus2 className="size-4" />
-                          <span>Scan Card on Page</span>
-                        </>
-                      )}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="lg"
-                      disabled={scanning}
-                      onClick={handleStartPageScan}
-                      title="Scan a full binder page image"
-                      className="shrink-0"
-                    >
-                      <IconLayoutGrid className="size-4" />
-                      <span>Page</span>
-                    </Button>
-                  </div>
+                  <Button
+                    type="button"
+                    size="lg"
+                    disabled={matching || fillingPage}
+                    onClick={() => handleStartScan('auto')}
+                    className="mt-1 w-full"
+                  >
+                    {scanning ? (
+                      <>
+                        <IconLoader2 className="size-4 animate-spin" />
+                        <span>Click or drag on page…</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconFocus2 className="size-4" />
+                        <span>Scan on Page</span>
+                      </>
+                    )}
+                  </Button>
 
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <span>Shortcut</span>
@@ -3269,32 +3421,22 @@ export default function App() {
                   <Button
                     type="button"
                     size="default"
-                    onClick={handleStartScan}
+                    disabled={matching || fillingPage}
+                    onClick={() => handleStartScan('auto')}
+                    title="Click a card or binder page, or drag to select"
                     className="flex-1"
                   >
                     {scanning ? (
                       <>
                         <IconLoader2 className="size-4 animate-spin" />
-                        <span>Click a card or drag on page…</span>
+                        <span>Click or drag on page…</span>
                       </>
                     ) : (
                       <>
                         <IconFocus2 className="size-4" />
-                        <span>Scan Another Card</span>
+                        <span>Scan Again</span>
                       </>
                     )}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="default"
-                    disabled={scanning}
-                    onClick={handleStartPageScan}
-                    title="Scan a full binder page image"
-                    className="shrink-0"
-                  >
-                    <IconLayoutGrid className="size-4" />
-                    <span>Page</span>
                   </Button>
                   <ShortcutKeycaps
                     shortcut={scanShortcut}
@@ -3388,67 +3530,95 @@ export default function App() {
             <span>Signing in…</span>
           </div>
         ) : authData ? (
-          <>
-            <div
-              className="flex min-w-0 items-center gap-2"
-              title={authData.user.name || authData.user.email}
-            >
-              <span
-                className={cn(
-                  'flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border bg-muted text-muted-foreground',
-                  authData.isPro &&
-                    'border-transparent ring-2 ring-primary ring-offset-1 ring-offset-background'
-                )}
-              >
-                {avatarSrc && !avatarFailed ? (
-                  <img
-                    src={avatarSrc}
-                    alt={authData.user.name || 'User'}
-                    referrerPolicy="no-referrer"
-                    onError={() => setAvatarFailed(true)}
-                    className="size-full object-cover"
-                  />
-                ) : (
-                  <IconUser className="size-3.5" />
-                )}
-              </span>
-              <span className="truncate text-xs font-medium text-foreground">
-                {authData.user.name || authData.user.email}
-              </span>
-              {IS_DEV && (
-                <span
-                  title={`Dev build · ${SITE_BASE_URL}`}
-                  className="shrink-0 rounded bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tracking-wider text-warning"
+          (() => {
+            const extraBinderSlots = Math.max(
+              0,
+              Math.floor(authData.extraBinderSlots ?? 0)
+            );
+            const hasAddonOnly = !authData.isPro && extraBinderSlots > 0;
+            return (
+              <>
+                <div
+                  className="flex min-w-0 items-center gap-2.5"
+                  title={authData.user.name || authData.user.email}
                 >
-                  DEV
-                </span>
-              )}
-            </div>
+                  <span className="relative inline-flex shrink-0">
+                    <span
+                      className={cn(
+                        'flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border bg-muted text-muted-foreground',
+                        authData.isPro
+                          ? 'border-transparent ring-[1.5px] ring-primary/90 ring-offset-[1.5px] ring-offset-background'
+                          : hasAddonOnly
+                            ? 'border-transparent ring-[1.5px] ring-warning/80 ring-offset-[1.5px] ring-offset-background'
+                            : null
+                      )}
+                    >
+                      {avatarSrc && !avatarFailed ? (
+                        <img
+                          src={avatarSrc}
+                          alt={authData.user.name || 'User'}
+                          referrerPolicy="no-referrer"
+                          onError={() => setAvatarFailed(true)}
+                          className="size-full object-cover"
+                        />
+                      ) : (
+                        <IconUser className="size-[55%]" />
+                      )}
+                    </span>
+                    {extraBinderSlots > 0 ? (
+                      <span className="pointer-events-none absolute -top-1 -right-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-[9px] leading-none font-semibold whitespace-nowrap text-warning-foreground ring-[1.5px] ring-background tabular-nums">
+                        <span className="sr-only">
+                          {`${extraBinderSlots} extra binder${extraBinderSlots > 1 ? 's' : ''}`}
+                        </span>
+                        <span aria-hidden="true">{`+${extraBinderSlots}`}</span>
+                      </span>
+                    ) : null}
+                    {authData.isPro ? (
+                      <span className="pointer-events-none absolute -bottom-1.5 left-1/2 inline-flex h-[13px] -translate-x-1/2 items-center justify-center rounded-full bg-brand px-1.5 text-[8px] leading-none font-bold tracking-wider text-brand-foreground uppercase ring-[1.5px] ring-background">
+                        <span className="sr-only">Pro member</span>
+                        <span aria-hidden="true">Pro</span>
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {authData.user.name || authData.user.email}
+                  </span>
+                  {IS_DEV && (
+                    <span
+                      title={`Dev build · ${SITE_BASE_URL}`}
+                      className="shrink-0 rounded bg-warning/20 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold tracking-wider text-warning"
+                    >
+                      DEV
+                    </span>
+                  )}
+                </div>
 
-            <div className="flex shrink-0 items-center gap-1">
-              <a
-                href={SITE_BASE_URL}
-                target="_blank"
-                rel="noreferrer"
-                title="Open BinderPage"
-                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              >
-                <span>BinderPage</span>
-                <IconExternalLink className="size-3" />
-              </a>
-              <span className="h-3 w-px bg-border" aria-hidden="true" />
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                disabled={signingOut}
-                onClick={() => setSignOutOpen(true)}
-                className="text-muted-foreground hover:text-destructive"
-              >
-                <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
-              </Button>
-            </div>
-          </>
+                <div className="flex shrink-0 items-center gap-1">
+                  <a
+                    href={SITE_BASE_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="Open BinderPage"
+                    className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <span>BinderPage</span>
+                    <IconExternalLink className="size-3" />
+                  </a>
+                  <span className="h-3 w-px bg-border" aria-hidden="true" />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={signingOut}
+                    onClick={() => setSignOutOpen(true)}
+                    className="text-muted-foreground hover:text-destructive"
+                  >
+                    <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
+                  </Button>
+                </div>
+              </>
+            );
+          })()
         ) : (
           <>
             <a
@@ -3566,8 +3736,8 @@ export default function App() {
         open={Boolean(pageScanSession) && !isTemplateWorkbench}
         canvas={pageScanSession?.canvas ?? null}
         previewUrl={pageScanSession?.previewUrl ?? null}
-        cols={selectedBinder?.layout.cols ?? 3}
-        rows={selectedBinder?.layout.rows ?? 3}
+        cols={pageScanSession?.cols ?? selectedBinder?.layout.cols ?? 3}
+        rows={pageScanSession?.rows ?? selectedBinder?.layout.rows ?? 3}
         locale={locale}
         filling={fillingPage}
         targetKind="binder"

@@ -1,0 +1,58 @@
+{
+  "name": "@binderpage/core",
+  "version": "0.1.0",
+  "description": "Shared core utilities for BinderPage and Pokemon Card Scanner: crop geometry, binder grid layout math, card visual fingerprinting, and image upload compression.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/binderpage/pokemon-card-scanner.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://binderpage.com",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./locales": {
+      "types": "./dist/locales.d.ts",
+      "import": "./dist/locales.js"
+    },
+    "./crop-geometry": {
+      "types": "./dist/crop-geometry.d.ts",
+      "import": "./dist/crop-geometry.js"
+    },
+    "./grid-layout": {
+      "types": "./dist/grid-layout.d.ts",
+      "import": "./dist/grid-layout.js"
+    },
+    "./card-fingerprint": {
+      "types": "./dist/card-fingerprint.d.ts",
+      "import": "./dist/card-fingerprint.js"
+    },
+    "./image-upload": {
+      "types": "./dist/image-upload.d.ts",
+      "import": "./dist/image-upload.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "pnpm build"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,11 +1,10 @@
-import { fingerprintBaseUrl } from './config';
-import type { CardLocale } from './locales';
+import type { CardLocale } from './locales.js';
 
 /**
- * 浏览器本地视觉指纹识卡引擎（与 binderpage/src/lib/card-identifier.ts 严格同算法）：
- * - 缩放到 24 × 32（契合 5:7 TCG 卡面比例）
+ * 视觉指纹识卡核心算法（纯 TypeScript，Node 与浏览器共用同一套像素算法）：
+ * - 统一缩放到 24 × 32（契合 5:7 TCG 卡面比例）
  * - Y 通道 8×8 网格（64 维）+ Cb/Cr 通道 6×8 网格（96 维）= 160 维单位向量
- * - Int8 量化索引通过原生 IndexedDB 持久化缓存，按 manifest.generatedAt 增量更新
+ * - Int8 量化存储（每张卡仅 160 字节）
  */
 
 export const FINGERPRINT_VERSION = 1;
@@ -21,8 +20,12 @@ const Y_DIM = Y_COLS * Y_ROWS; // 64
 const C_DIM = C_COLS * C_ROWS; // 48
 export const FINGERPRINT_DIM = Y_DIM + C_DIM * 2; // 160
 
+/** 亮度与色度在最终余弦相似度中的能量权重（合计 1.0）。 */
 const Y_WEIGHT = Math.sqrt(0.55);
 const C_WEIGHT = Math.sqrt(0.45);
+
+/** 160 维单位向量的量化乘数（乘 360 后夹紧到 [-127, 127]，充分利用 Int8 精度）。 */
+const QUANT_SCALE = 360;
 
 export interface FingerprintManifest {
   version: number;
@@ -41,6 +44,7 @@ export interface IndexedCardMeta {
   rarity: string | null;
 }
 
+/** 紧凑字典编码的卡牌元数据表（与 index.bin 严格按行号 1:1 对齐）。 */
 export interface CompactCardsTable {
   sets: [string, string][];
   rarities: string[];
@@ -56,17 +60,48 @@ export interface LoadedFingerprintIndex {
 
 export interface CardMatchResult {
   externalId: string;
+  /** 余弦相似度（0 ~ 1，越高越像）。 */
   score: number;
 }
 
-interface StoredCardIndex {
-  locale: CardLocale;
-  version: number;
-  generatedAt: string;
-  cards: CompactCardsTable;
-  vectors: Int8Array;
+/** 将卡牌元数据数组编码为紧凑字典表（Node 构建脚本使用）。 */
+export function encodeCompactCardsTable(
+  cards: readonly IndexedCardMeta[]
+): CompactCardsTable {
+  const setMap = new Map<string, number>();
+  const sets: [string, string][] = [];
+  const rarityMap = new Map<string, number>();
+  const rarities: string[] = [];
+  const rows: [string, string, number, string, number][] = [];
+
+  for (const card of cards) {
+    const setKey = `${card.setId}\u0000${card.setName}`;
+    let setIdx = setMap.get(setKey);
+    if (setIdx === undefined) {
+      setIdx = sets.length;
+      setMap.set(setKey, setIdx);
+      sets.push([card.setId, card.setName]);
+    }
+
+    let rarityIdx = -1;
+    if (card.rarity) {
+      const existing = rarityMap.get(card.rarity);
+      if (existing === undefined) {
+        rarityIdx = rarities.length;
+        rarityMap.set(card.rarity, rarityIdx);
+        rarities.push(card.rarity);
+      } else {
+        rarityIdx = existing;
+      }
+    }
+
+    rows.push([card.externalId, card.name, setIdx, card.number, rarityIdx]);
+  }
+
+  return { sets, rarities, rows };
 }
 
+/** 将紧凑字典表解码为 externalId 数组与 O(1) 元数据查表。 */
 export function decodeCompactCardsTable(table: CompactCardsTable): {
   ids: string[];
   cardsById: Map<string, IndexedCardMeta>;
@@ -119,6 +154,10 @@ function normalizeSegment(
   }
 }
 
+/**
+ * 从 24 × 32 原始像素缓冲区提取 160 维单位视觉指纹向量。
+ * Node（sharp 输出 RGB，stride=3）与浏览器（Canvas ImageData 输出 RGBA，stride=4）共用此函数。
+ */
 export function extractFingerprintFromRgb(
   pixels: Uint8Array | Uint8ClampedArray,
   stride: 3 | 4
@@ -186,6 +225,17 @@ export function extractFingerprintFromRgb(
   return out;
 }
 
+/** 将 160 维浮点指纹量化为 Int8Array（供离线写盘）。 */
+export function quantizeFingerprint(vec: Float32Array): Int8Array {
+  const out = new Int8Array(vec.length);
+  for (let i = 0; i < vec.length; i++) {
+    const q = Math.round((vec[i] ?? 0) * QUANT_SCALE);
+    out[i] = q > 127 ? 127 : q < -127 ? -127 : q;
+  }
+  return out;
+}
+
+/** 对整语言向量库做精确余弦相似度检索，返回 Top-K 候选。 */
 export function matchFingerprint(
   query: Float32Array,
   vectors: Int8Array,
@@ -249,8 +299,9 @@ export function matchFingerprint(
   return results;
 }
 
+/** 浏览器端从图片元素 / Canvas / Video 提取指纹。 */
 export function extractFingerprintFromSource(
-  source: HTMLImageElement | HTMLCanvasElement
+  source: HTMLImageElement | HTMLCanvasElement | HTMLVideoElement
 ): Float32Array {
   const canvas = document.createElement('canvas');
   canvas.width = FINGERPRINT_SAMPLE_W;
@@ -270,182 +321,4 @@ export function extractFingerprintFromSource(
     FINGERPRINT_SAMPLE_H
   );
   return extractFingerprintFromRgb(imageData.data, 4);
-}
-
-// --- Native IndexedDB cache ---
-
-const DB_NAME = 'pokemon-card-identifier-cache';
-const DB_VERSION = 1;
-const STORE_NAME = 'cardIndexes';
-
-let dbPromise: Promise<IDBDatabase | null> | null = null;
-
-function openCacheDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  if (dbPromise) return dbPromise;
-
-  dbPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME, { keyPath: 'locale' });
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        db.onclose = () => {
-          dbPromise = null;
-        };
-        resolve(db);
-      };
-      req.onerror = () => {
-        dbPromise = null;
-        resolve(null);
-      };
-    } catch {
-      dbPromise = null;
-      resolve(null);
-    }
-  });
-
-  return dbPromise;
-}
-
-async function readStoredIndex(
-  locale: CardLocale
-): Promise<StoredCardIndex | null> {
-  const db = await openCacheDb();
-  if (!db) return null;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(locale);
-      req.onsuccess = () =>
-        resolve((req.result as StoredCardIndex | undefined) ?? null);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-async function writeStoredIndex(record: StoredCardIndex): Promise<void> {
-  const db = await openCacheDb();
-  if (!db) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
-}
-
-function hydrateStoredRecord(record: StoredCardIndex): LoadedFingerprintIndex {
-  const vectors =
-    record.vectors instanceof Int8Array
-      ? record.vectors
-      : new Int8Array(record.vectors);
-  const { ids, cardsById } = decodeCompactCardsTable(record.cards);
-  return {
-    count: ids.length,
-    ids,
-    cardsById,
-    vectors,
-  };
-}
-
-const indexCache = new Map<CardLocale, Promise<LoadedFingerprintIndex>>();
-
-export function loadFingerprintIndex(
-  locale: CardLocale
-): Promise<LoadedFingerprintIndex> {
-  const cached = indexCache.get(locale);
-  if (cached) return cached;
-
-  const base = fingerprintBaseUrl(locale);
-  const request = (async (): Promise<LoadedFingerprintIndex> => {
-    const stored = await readStoredIndex(locale);
-
-    let manifest: FingerprintManifest | null = null;
-    try {
-      const manifestRes = await fetch(`${base}/manifest.json`, {
-        cache: 'no-cache',
-      });
-      if (manifestRes.ok) {
-        manifest = (await manifestRes.json()) as FingerprintManifest;
-      } else if (manifestRes.status === 404 && !stored) {
-        throw new Error(`INDEX_NOT_FOUND:${locale}`);
-      }
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message.startsWith('INDEX_NOT_FOUND:')
-      ) {
-        throw error;
-      }
-    }
-
-    if (!manifest) {
-      if (stored && stored.version === FINGERPRINT_VERSION) {
-        return hydrateStoredRecord(stored);
-      }
-      throw new Error(`INDEX_NOT_FOUND:${locale}`);
-    }
-
-    if (manifest.dim !== FINGERPRINT_DIM) {
-      throw new Error(
-        `Fingerprint dimension mismatch: expected ${FINGERPRINT_DIM}, got ${manifest.dim}`
-      );
-    }
-
-    if (
-      stored &&
-      stored.version === manifest.version &&
-      stored.generatedAt === manifest.generatedAt &&
-      stored.cards.rows.length === manifest.count &&
-      stored.vectors.byteLength === manifest.count * FINGERPRINT_DIM
-    ) {
-      return hydrateStoredRecord(stored);
-    }
-
-    const versionQuery = encodeURIComponent(manifest.generatedAt);
-    const [cardsRes, binRes] = await Promise.all([
-      fetch(`${base}/cards.json?v=${versionQuery}`),
-      fetch(`${base}/index.bin?v=${versionQuery}`),
-    ]);
-    if (!cardsRes.ok || !binRes.ok) {
-      if (stored && stored.version === FINGERPRINT_VERSION) {
-        return hydrateStoredRecord(stored);
-      }
-      throw new Error(`INDEX_INCOMPLETE:${locale}`);
-    }
-
-    const [cards, buffer] = await Promise.all([
-      cardsRes.json() as Promise<CompactCardsTable>,
-      binRes.arrayBuffer(),
-    ]);
-
-    const record: StoredCardIndex = {
-      locale,
-      version: manifest.version,
-      generatedAt: manifest.generatedAt,
-      cards,
-      vectors: new Int8Array(buffer),
-    };
-
-    void writeStoredIndex(record);
-    return hydrateStoredRecord(record);
-  })().catch((error) => {
-    indexCache.delete(locale);
-    throw error;
-  });
-
-  indexCache.set(locale, request);
-  return request;
 }

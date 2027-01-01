@@ -1,0 +1,39 @@
+{
+  "name": "pokemon-card-scanner",
+  "version": "0.1.5",
+  "private": true,
+  "description": "Identify Pokemon TCG cards on any webpage by click or drag.",
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "dev:firefox": "wxt -b firefox",
+    "build": "wxt build",
+    "build:firefox": "wxt build -b firefox",
+    "zip": "wxt zip",
+    "typecheck": "wxt prepare && tsc --noEmit",
+    "postinstall": "wxt prepare"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "@binderpage/core": "workspace:*",
+    "@tabler/icons-react": "^3.36.1",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-grid-layout": "^2.3.0",
+    "shadcn": "^4.15.0",
+    "tailwind-merge": "^3.0.2",
+    "tw-animate-css": "^1.3.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/chrome": "^0.0.317",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@wxt-dev/module-react": "^1.1.3",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.7.2",
+    "wxt": "^0.19.29"
+  }
+}

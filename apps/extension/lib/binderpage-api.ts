@@ -34,6 +34,7 @@ export interface RemoteBinderItem {
 export interface BindersResponse {
   user: BinderPageUser;
   isPro: boolean;
+  extraBinderSlots?: number;
   maxBinders: number | null;
   maxPages: number | null;
   items: RemoteBinderItem[];
@@ -257,17 +258,15 @@ export async function placeCardInTemplateSlot(input: {
   return (await res.json()) as PlaceTemplateCardResult;
 }
 
-/** 上传模板槽位自定义图（裁剪成品图 + 可选原图）到 R2（需 Pro）。 */
+/** 上传模板槽位原图到 R2（单图直存 originals/，不再传裁剪副本；传 originalKey 时仅关联已有原图）。 */
 export async function uploadTemplateSlotImage(input: {
-  file: File;
-  originalFile?: File | null;
+  file?: File | null;
   originalKey?: string | null;
   name?: string;
 }): Promise<UploadSlotImageResult> {
   const fd = new FormData();
-  fd.append('file', input.file);
-  if (input.originalFile) {
-    fd.append('originalFile', input.originalFile);
+  if (input.file) {
+    fd.append('file', input.file);
   }
   if (input.originalKey) {
     fd.append('originalKey', input.originalKey);

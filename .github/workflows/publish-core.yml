@@ -1,0 +1,54 @@
+name: Publish @binderpage/core
+
+on:
+  push:
+    tags:
+      - 'core-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Build & Publish @binderpage/core
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify tag matches package version
+        if: github.ref_type == 'tag'
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#core-v}"
+          PKG_VER="$(node -p "require('./packages/core/package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Error: tag version ($TAG_VER) does not match packages/core/package.json ($PKG_VER)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check
+        run: pnpm typecheck
+
+      - name: Build @binderpage/core
+        run: pnpm build:core
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: pnpm --filter @binderpage/core publish --access public --provenance --no-git-checks

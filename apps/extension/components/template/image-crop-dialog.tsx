@@ -8,13 +8,18 @@ import {
 } from '@tabler/icons-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { renderCroppedDataUrl } from '@/lib/template-grid';
+import { type CropAreaPercent, sanitizeCropArea } from '@/lib/template-grid';
 import { cn } from '@/lib/utils';
 
 export interface CropStateValue {
   x: number;
   y: number;
   zoom: number;
+  area?: CropAreaPercent;
+}
+
+export interface CropConfirmValue extends CropStateValue {
+  area: CropAreaPercent;
 }
 
 interface ImageCropDialogProps {
@@ -25,8 +30,7 @@ interface ImageCropDialogProps {
   busy?: boolean;
   onCancel: () => void;
   onConfirm: (result: {
-    dataUrl: string;
-    crop: CropStateValue;
+    crop: CropConfirmValue;
   }) => void | Promise<void>;
 }
 
@@ -42,7 +46,7 @@ function clamp(value: number, min: number, max: number): number {
  * 轻量无依赖图片裁剪弹窗（适配 Chrome Side Panel 窄屏）：
  * - 支持拖拽平移、滚轮/滑块缩放（1× ~ 4×）、重置；
  * - 裁剪框严格锁定目标卡槽的真实宽高比（含合并多格）；
- * - 确认时通过 Canvas 输出最大边 1000px WebP 成品图及归一化前的偏移缩放参数。
+ * - 确认时只输出百分比裁剪框（area）与偏移缩放参数，不生成裁剪副本图。
  */
 export function ImageCropDialog({
   open,
@@ -72,6 +76,7 @@ export function ImageCropDialog({
     origX: number;
     origY: number;
   } | null>(null);
+  const appliedAreaRef = useRef(false);
 
   // 监听裁剪舞台尺寸（使用 callback ref，避免 Portal 异步挂载漏绑 ResizeObserver）
   useEffect(() => {
@@ -90,6 +95,7 @@ export function ImageCropDialog({
 
   // 远程 R2/站内原图先经扩展 host_permissions 拉取为本地 blob: URL，绕开 CORS 与无 CORS 缓存污染
   useEffect(() => {
+    appliedAreaRef.current = false;
     if (!open || !imageSrc) {
       setResolvedSrc(null);
       return;
@@ -167,6 +173,49 @@ export function ImageCropDialog({
     return { coverScale, baseW, baseH, dispW, dispH, maxOffsetX, maxOffsetY };
   }, [naturalSize, cropBox.width, cropBox.height, zoom]);
 
+  // 优先按百分比裁剪框（area）反算当前舞台的初始 zoom 与 offset，避免主站与侧边栏舞台尺寸不同导致跨端二次裁剪错位
+  useEffect(() => {
+    if (appliedAreaRef.current || !open || !naturalSize) return;
+    const area = sanitizeCropArea(initialCrop?.area);
+    if (!area) return;
+    const coverScale = Math.max(
+      cropBox.width / naturalSize.width,
+      cropBox.height / naturalSize.height
+    );
+    const sw = (area.width / 100) * naturalSize.width;
+    const sh = (area.height / 100) * naturalSize.height;
+    const sx = (area.x / 100) * naturalSize.width;
+    const sy = (area.y / 100) * naturalSize.height;
+    if (sw <= 0 || sh <= 0 || coverScale <= 0) return;
+
+    const nextZoom = clamp(
+      Math.max(
+        cropBox.width / (sw * coverScale),
+        cropBox.height / (sh * coverScale)
+      ),
+      MIN_ZOOM,
+      MAX_ZOOM
+    );
+    const totalScale = coverScale * nextZoom;
+    const dispW = naturalSize.width * totalScale;
+    const dispH = naturalSize.height * totalScale;
+    const maxOffsetX = Math.max(0, (dispW - cropBox.width) / 2);
+    const maxOffsetY = Math.max(0, (dispH - cropBox.height) / 2);
+    const nextX = clamp(
+      (naturalSize.width / 2 - (sx + sw / 2)) * totalScale,
+      -maxOffsetX,
+      maxOffsetX
+    );
+    const nextY = clamp(
+      (naturalSize.height / 2 - (sy + sh / 2)) * totalScale,
+      -maxOffsetY,
+      maxOffsetY
+    );
+    appliedAreaRef.current = true;
+    setZoom(Number(nextZoom.toFixed(3)));
+    setOffset({ x: nextX, y: nextY });
+  }, [open, naturalSize, initialCrop?.area, cropBox.width, cropBox.height]);
+
   const clampedOffset = useMemo(() => {
     if (!coverMetrics) return offset;
     return {
@@ -232,7 +281,7 @@ export function ImageCropDialog({
   };
 
   const handleConfirm = useCallback(async () => {
-    if (!resolvedSrc || !coverMetrics || !naturalSize) return;
+    if (!coverMetrics || !naturalSize) return;
     setRendering(true);
     setError(null);
     try {
@@ -255,19 +304,22 @@ export function ImageCropDialog({
         naturalSize.height - sy
       );
 
-      const dataUrl = await renderCroppedDataUrl(resolvedSrc, {
-        x: sx,
-        y: sy,
-        width: sw,
-        height: sh,
+      const area = sanitizeCropArea({
+        x: (sx / naturalSize.width) * 100,
+        y: (sy / naturalSize.height) * 100,
+        width: (sw / naturalSize.width) * 100,
+        height: (sh / naturalSize.height) * 100,
       });
+      if (!area) {
+        throw new Error('Invalid crop area');
+      }
 
       await onConfirm({
-        dataUrl,
         crop: {
           x: Math.round(clampedOffset.x * 100) / 100,
           y: Math.round(clampedOffset.y * 100) / 100,
           zoom: Math.round(zoom * 100) / 100,
+          area,
         },
       });
     } catch (err) {
@@ -278,7 +330,6 @@ export function ImageCropDialog({
       setRendering(false);
     }
   }, [
-    resolvedSrc,
     coverMetrics,
     naturalSize,
     zoom,

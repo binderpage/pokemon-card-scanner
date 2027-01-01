@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="public/logo.svg" alt="Pokemon Card Scanner Logo" width="76" />
+<img src="apps/extension/public/logo.svg" alt="Pokemon Card Scanner Logo" width="76" />
 
 <h1>Pokemon Card Scanner</h1>
 
@@ -113,7 +113,10 @@ WXT will launch a Chrome instance with the extension preloaded and hot-reload en
 # Type check
 pnpm typecheck
 
-# Production build (.output/chrome-mv3)
+# Build @binderpage/core
+pnpm build:core
+
+# Production build (apps/extension/.output/chrome-mv3)
 pnpm build
 
 # Package zip for Chrome Web Store
@@ -123,7 +126,12 @@ pnpm zip
 To load the production build manually in Chrome:
 
 1. Open `chrome://extensions` and enable **Developer mode**.
-2. Click **Load unpacked** and select `.output/chrome-mv3`.
+2. Click **Load unpacked** and select `apps/extension/.output/chrome-mv3`.
+
+### Workspace Structure
+
+- `packages/core` (`@binderpage/core`) — Zero-dependency shared core utilities (crop geometry, grid layout math, card fingerprinting, locales, image compression) published to npm.
+- `apps/extension` (`pokemon-card-scanner`) — WXT Manifest V3 Chrome extension.
 
 ## Tech Stack
 

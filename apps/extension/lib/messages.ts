@@ -1,4 +1,4 @@
-export type ScanMode = 'card' | 'page';
+export type ScanMode = 'auto' | 'card' | 'page';
 
 export interface CropRect {
   x: number;
